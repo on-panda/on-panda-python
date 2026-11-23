@@ -108,16 +108,13 @@ __________
 - 续写足够长度的 replacement_text，且不截断 function 模板标记
 
 ## Dialog
-- 每次 is_good=false 时的 correction 都会
-    1. 先基于旧的 dialog 做截断
-    2. 拼接上 replacement_text 后根据要求用 policy 的 tokenizer 对前缀做 round 和归一化
-    3. 再用 policy 基于处理后的前缀继续生成，最终形成新的 dialog
-- 每个 dialog 都有一个唯一的、递增的正整数 key，同时会用 list 的形式告知其 ancestor_keys
-- 新的 dialog 通过 correct_once 的 tool message 返回。若判 is_good 后，会从原 policy prompt 独立采样出新消息
-- partial_dialog="true" 省略未变化的历史。对于子 dialog，用父 dialog 同一 message index 的消息作基准：`<｜CM｜message_delta>` 中的 common_prefix_chars 是父子两条最终消息体在 CM 模板下的公共前缀字符数（不含消息头）。`<｜CM｜fork/>` 左边只摘录公共前缀末尾最多 50 个 UTF-8 字节，右边是新消息的全部剩余原文，可以为空
-- 新消息是 ancestor_keys 为空的独立新根，收到了新消息后，避免回选旧消息的 dialog_key
+- 定位成功后，系统在所选 dialog 的修改位置拼接 replacement_text，按预设的 max_replacement_tokens 在 policy 的 token 空间截断替文。若消息尚未结束，系统再让 policy model 续写
+- 每个 dialog 都有唯一、递增的正整数 key。产生新答复时，correct_once 的 tool message 会返回新的 dialog 和 ancestor_keys
+- 如果本轮有续写，`<continuation_prefix_tail>` 会展示被截断过，实际续写的前缀；下方 dialog 才是本轮要评审的答复
+- 属性 prefix_omitted="true" 表示省略了重复的开头部分内容，以节省 context：dialog 省略的是前面的历史消息，message 省略的是与父 dialog 同一 index 的消息相同的前缀。表示省略的 `......` 不是原文，不要摘抄进锚点
+- 判 is_good 后，若从原 policy prompt 独立采样，新 dialog 的 ancestor_keys 为空，展示完整的新答复。从这条答复开始纠正，避免回选已归档的 dialog_key
 - 如果不满意最近的修改，可以通过 dialog_key 指定更早的 dialog_key，基于之前的对话继续纠正；dialog_key 默认为最新的，也就是数值最大的 key
-    - correction 和 location_index 的范围是 dialog_key 对应的完整的 dialog（可能需要脑补完整 dailog）；指定 dialog_key 之外的 context 可以忽略（往往忽略历史 dialog 中被截断的部分）
+    - correction 和 location_index 的范围始终是 dialog_key 对应的完整 dialog，不限于本次展示的片段；不用计入其他 dialog 中的匹配
 - is_good=true 表示对应的 dialog_key 的答复已经恰当，本轮纠正结束
 
 </correcting_prompt>

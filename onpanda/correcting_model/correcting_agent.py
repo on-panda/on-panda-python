@@ -89,14 +89,12 @@ class CorrectingAgent:
             arguments = json.loads(arguments_text)
         except json.JSONDecodeError as error:
             arguments = arguments_text
-            feedback = f"Invalid correct_once arguments JSON: {error}"
+            feedback = f"correct_once 的参数不是有效的 JSON：{error}"
         else:
             key = arguments.get("dialog_key", key)
             feedback = None
             if type(key) is not int or key not in dialogs:
-                feedback = (
-                    f"Unknown dialog_key={key!r}; available keys: {list(dialogs)}"
-                )
+                feedback = f"dialog_key={key!r} 不存在，可选值：{list(dialogs)}"
                 key = None
             arguments_text = json.dumps(arguments, ensure_ascii=False, indent=2)
 
@@ -147,7 +145,10 @@ class CorrectingAgent:
             location = record["messages_location"]
             if not location.get("not_found") or (not allow_rollout and key is not None):
                 break
-            tool_content = f"{location['find_feedback']}。请重新提交 correct_once。"
+            tool_content = (
+                f"<correcting_prompt>\n{location['find_feedback']}。请重新提交 correct_once。\n"
+                "</correcting_prompt>"
+            )
 
         if key is None:
             key = max(dialogs)
@@ -160,14 +161,19 @@ class CorrectingAgent:
                 tool_content=None,
             )
         tools = parent["tools"]
+        continuation_prefix = None
         if location.get("not_found"):
-            fork = -1
+            rejected_message = None
             child_dialog = _generate_new_dialog(
                 parent["messages"][:-1], tools, policy_chat
             )
-            note = "定位失败，policy 已重新生成本轮 assistant。"
+            note = (
+                "- 未定位到修改位置，未应用 replacement_text。\n"
+                f"- policy model 已基于 dialog_key={key} 重新生成本轮 assistant 答复。"
+            )
         else:
             fork = location["path_keys"][0]
+            rejected_message = parent["messages"][fork]
             truncated = adapter_policy.truncate_partial_messages(
                 parent["messages"],
                 decision["partial_messages"],
@@ -177,14 +183,21 @@ class CorrectingAgent:
             record["truncated_continue_prefix"] = response_template.apply(messages[-1])[
                 "templated_prompt"
             ]
-            note = f"max_replacement_tokens={self.max_replacement_tokens}"
+            note = (
+                f"- 已在 dialog_key={key} 的 assistant 消息（index={fork + 1}）中定位到修改位置。\n"
+                f"- 系统按 max_replacement_tokens={self.max_replacement_tokens} 截取 replacement_text。"
+            )
             if messages[-1].get("finish_reason") not in ("stop", "tool_calls"):
+                continuation_prefix = record["truncated_continue_prefix"]
+                note += "下方先示意续写起点，再展示 policy model 续写后的答复。"
                 messages = policy_chat(
                     dict(messages=messages, tools=tools),
                     return_traj=True,
                     continue_final_message=True,
                     skip_special_tokens=False,
                 )["trajectory"]["messages"]
+            else:
+                note += "replacement_text 已结束本条消息，未请求 policy model 续写。"
             operation = dict(
                 operator="continue_with_input",
                 is_prompt_modified=fork < policy_prompt_length(parent["messages"]),
@@ -204,13 +217,14 @@ class CorrectingAgent:
             child,
             ancestors[::-1],
             self.correction_scope,
-            rejected_message=parent["messages"][fork],
+            last_turn_only=True,
+            rejected_message=rejected_message,
+            continuation_prefix=continuation_prefix,
         )
         return dict(
             dialog_key=child,
             corrected_messages=dialogs[child]["messages"],
-            tool_content=f"<correcting_prompt>\n{note}\n</correcting_prompt>\n"
-            + content["text"],
+            tool_content=f"<correcting_prompt>\n{note}\n</correcting_prompt>\n\n{content['text']}",
         )
 
     def iterative_correction_till_good(
@@ -317,9 +331,9 @@ class CorrectingAgent:
                         last_turn_only=True,
                     )
                     tool_content = (
-                        f"<correcting_prompt>dialog_key={key}: is_good=true，上一轮评审已归档。"
-                        f"以下是从原 policy prompt 独立生成的新答复（dialog_key={new_key}）。"
-                        "从这条新答复开始，用 correct_once 纠正不妥之处，满意后提交 is_good=true。</correcting_prompt>\n"
+                        f"<correcting_prompt>\n- dialog_key={key} 已判 is_good=true，上一轮评审已归档。\n"
+                        f"- 以下是从原 policy prompt 独立生成的新答复（dialog_key={new_key}）。"
+                        "从这条新答复开始，用 correct_once 纠正不妥之处，满意后提交 is_good=true。\n</correcting_prompt>\n\n"
                         + new_root["text"]
                     )
                 key = new_key
@@ -373,8 +387,6 @@ class CorrectingAgent:
             uuid=str(uuid4()),
             update_time=time.time_ns() // 1_000_000,
             dialogs={str(k): v for k, v in dialogs.items()},
-            hash_map={},
-            deleted_dialogs={},
         )
         return result
 
@@ -402,7 +414,7 @@ if __name__ == "__main__":
     tree(corrected)
 
     tmp_prefix = f"/tmp/{boxx.localTimeStr()}"
-
+    print("Save to:", tmp_prefix + ".corrected.json")
     boxx.savejson(corrected, tmp_prefix + ".corrected.json")
     boxx.savejson(
         corrected["correcting_trajectory"], tmp_prefix + ".correcting.panda.json"

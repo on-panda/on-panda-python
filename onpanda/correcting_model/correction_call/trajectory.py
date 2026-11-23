@@ -104,9 +104,12 @@ def render_dialog(
     *,
     last_turn_only=False,
     rejected_message=None,
+    continuation_prefix=None,
 ):
-    """Mark the full snapshot; a rejected message renders the final assistant as a delta.
+    """Mark the full snapshot and render the dialog with its optional continuation prefix.
 
+    The preview is sliced from the child at the approximate continuation boundary.
+    When omitting history, show the last assistant for a child or the full new turn for a root.
     last_assistant covers the last consecutive group of assistant messages.
     A scope of None displays shared context without marking any message correctable.
     """
@@ -132,10 +135,15 @@ def render_dialog(
     if last_turn_only or rejected_message is not None:
         if not messages or messages[-1]["role"] != "assistant":
             raise ValueError(
-                "A partial dialog must end with the changed assistant message"
+                "Expected a final assistant message for last-turn rendering"
             )
-        dialog += ' partial_dialog="true"'
-        start = policy_prompt_length(messages) if last_turn_only else len(messages) - 1
+        start = (
+            policy_prompt_length(messages)
+            if last_turn_only and not ancestor_keys
+            else len(messages) - 1
+        )
+        if start:
+            dialog += ' prefix_omitted="true"'
     parts = [dialog + ">\n"]
     tool_names = {}
     for index, message in enumerate(messages):
@@ -168,19 +176,22 @@ def render_dialog(
         body = _render_body(message, index)
         text = body["templated_prompt"]
         if rejected_message is not None:
-            rejected = _render_body(rejected_message, index)["templated_prompt"]
-            prefix = commonprefix((rejected, text))
-            tail = prefix.encode("utf-8")[-50:].decode("utf-8", errors="ignore")
-            parts.extend(
-                (
-                    f'<{namespace}message_delta {attrs} common_prefix_chars="{len(prefix)}">\n',
-                    tail,
-                    f"<{namespace}fork/>",
-                    text[len(prefix) :],
-                    f"\n</{namespace}message_delta>",
+            bodies = [text, _render_body(rejected_message, index)["templated_prompt"]]
+            if continuation_prefix is not None:
+                continuation_prefix = text[: len(continuation_prefix)]
+                bodies.append(continuation_prefix)
+            shared = commonprefix(bodies)
+            tail = shared.encode("utf-8")[-50:].decode("utf-8", errors="ignore")
+            if len(tail) < len(shared):
+                attrs += ' prefix_omitted="true"'
+                tail = "......" + tail
+                text = tail + text[len(shared) :]
+            if continuation_prefix is not None:
+                excerpt = tail + continuation_prefix[len(shared) :]
+                parts.insert(
+                    0,
+                    f"<continuation_prefix_tail>{excerpt}</continuation_prefix_tail>\n\n",
                 )
-            )
-            continue
         parts.append(f"<{namespace}message {attrs}>\n")
         if message["role"] != "assistant" and isinstance(message.get("content"), list):
             offset = next(
@@ -229,11 +240,13 @@ def apply_correct_once(policy_traj, arguments):
     location_index = arguments.get("location_index", 0)
     replacement = arguments.get("replacement_text")
     if not isinstance(left, str) or not isinstance(right, str) or not right:
-        return not_found("Expected string anchors and a nonempty location_right")
+        return not_found(
+            "location_left 和 location_right 必须是字符串，且 location_right 不能为空"
+        )
     if type(location_index) is not int:
-        return not_found("location_index must be an integer")
+        return not_found("location_index 必须是整数")
     if not isinstance(replacement, str):
-        return not_found("replacement_text must be a string")
+        return not_found("replacement_text 必须是字符串")
 
     messages = policy_traj["messages"]
     anchor = left + right
@@ -250,9 +263,14 @@ def apply_correct_once(policy_traj, arguments):
             matches.append((body, pos + len(left)))
             pos = text.find(anchor, pos + 1)
     if not matches:
-        return not_found("Anchors not found in a correctable assistant message")
+        return not_found(
+            "在可修改的 assistant 消息中找不到与 location_left + location_right 匹配的连续原文"
+        )
     if not -len(matches) <= location_index < len(matches):
-        return not_found(f"location_index out of range: {location_index}", len(matches))
+        return not_found(
+            f"共匹配到 {len(matches)} 处，location_index={location_index} 超出范围",
+            len(matches),
+        )
 
     body, fork = matches[location_index]
     index = body["message_index"]
