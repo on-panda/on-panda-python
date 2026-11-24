@@ -11,6 +11,7 @@ import mxlm
 with mximport.inpkg():
     from .best_of_n_mixin import BestOfNMixin
     from .correction_call.trajectory import (
+        append_extra_context,
         apply_correct_once,
         build_initial_cm_traj,
         policy_prompt_length,
@@ -254,6 +255,7 @@ class CorrectingAgent:
         A good verdict ends the current round. Multi-candidate modes sample the next
         root from the original policy prompt and present it in the same CM history.
         Only till_good can correct earlier turns. The returned CM trajectory is a snapshot.
+        extra_context is per-task text or content items for the CM and judge only.
         """
         if mode not in ("till_good", "best_of_n", "pass_at_k"):
             raise ValueError(f"Unknown iterative_correction mode: {mode}")
@@ -359,13 +361,7 @@ class CorrectingAgent:
             ), f"{mode} candidates must share the original policy prompt"
         if mode == "best_of_n":
             context = render_dialog(dict(messages=deepcopy(prompt)), 1, [], None)
-            if extra_context is not None:
-                context.append(
-                    dict(
-                        type="text",
-                        text=f"\n<correcting_prompt>\n{extra_context}\n</correcting_prompt>",
-                    )
-                )
+            append_extra_context(context, extra_context)
             choice = BestOfNMixin.judge_candidates(
                 self.chat_correcting,
                 candidates,
@@ -407,7 +403,10 @@ if __name__ == "__main__":
         max_replacement_tokens=config["adapter_policy"].max_replacement_tokens,
     )
     corrected = agent.iterative_correction(
-        policy_session, rollout_num=3, mode="best_of_n"
+        policy_session,
+        extra_context="Pay attention to the second argument.",
+        rollout_num=3,
+        mode="best_of_n",
     )
     panda_json = corrected["panda_json"]
     correcting_trajectory = corrected["correcting_trajectory"]

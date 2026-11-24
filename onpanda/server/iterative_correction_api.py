@@ -46,6 +46,10 @@ DUMP_FILE_LOCKS = {}
 DUMP_FILE_LOCKS_GUARD = threading.Lock()
 
 
+def _prompt_hash(messages, tools):
+    return mxlm.hash_object_sha256_base64([messages, tools] if tools else messages)
+
+
 def dump_corrected_log(corrected, *, log_dir, prompt_hash, eval_name=None):
     if not log_dir:
         return
@@ -264,13 +268,11 @@ def _create_correction_app(
             eval_name = str(eval_name)
         # TODO: support structured response_format in iterative correction.
         tools = body.get("tools")
-        prompt_object = req_messages
-        while prompt_object and prompt_object[-1]["role"] == "assistant":
-            prompt_object = prompt_object[:-1]
-        if tools:
-            # Same messages with different tools are different prompts for pass_at_k and logs.
-            prompt_object = [prompt_object, tools]
-        prompt_hash = mxlm.hash_object_sha256_base64(prompt_object)
+        if mode == "pass_at_k" or log_dir:
+            prompt_object = req_messages
+            while prompt_object and prompt_object[-1]["role"] == "assistant":
+                prompt_object = prompt_object[:-1]
+            prompt_hash = _prompt_hash(prompt_object, tools)
 
         auth_header = headers.get("Authorization", "")
         bearer_token = (
@@ -312,18 +314,27 @@ def _create_correction_app(
                 raise ValueError(
                     f"Expected {expected} correction candidates, got {len(candidates)}"
                 )
-            dump_corrected_log(
-                corrected,
-                log_dir=log_dir,
-                prompt_hash=prompt_hash,
-                eval_name=eval_name,
-            )
+            if log_dir:
+                dump_corrected_log(
+                    corrected,
+                    log_dir=log_dir,
+                    prompt_hash=prompt_hash,
+                    eval_name=eval_name,
+                )
             return corrected, candidates
 
         if mode == "pass_at_k":
+            task_key = eval_name
+            if hijack_path == "correcting_agent":
+                if correcting_config.get("run_id") is not None:
+                    raise ValueError("run_id is not supported with pass_at_k")
+                root = os.path.realpath(
+                    os.path.expanduser(correcting_config["exp_root"])
+                )
+                task_key = (root, eval_name)
             with PASS_AT_K_TASKS_LOCK:
                 task_state = PASS_AT_K_TASKS.setdefault(
-                    eval_name,
+                    task_key,
                     {"k": rollout_num, "prompt_states": {}},
                 )
                 if int(task_state["k"]) != rollout_num:
@@ -402,10 +413,18 @@ def _serve(create_app, hijack_path, description, example_config):
     parser.add_argument(
         "--model", default="", help="Default policy model if request body omits model"
     )
+    agent_api = hijack_path == "correcting_agent"
     parser.add_argument(
-        "--log_dir",
-        default="",
-        help="Root directory for eval logs. If omitted, eval logs are not written.",
+        "--exp_root" if agent_api else "--log_dir",
+        dest="output_root",
+        metavar="EXP_ROOT" if agent_api else "LOG_DIR",
+        type=str.strip,
+        help=(
+            "Experiment root for eval_log and extra_context. Defaults to the current "
+            "directory if either exists here, otherwise /tmp/agent_correcting_api."
+            if agent_api
+            else "Root directory for eval logs. If omitted, eval logs are not written."
+        ),
     )
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=9300)
@@ -416,11 +435,14 @@ def _serve(create_app, hijack_path, description, example_config):
 
     base_url = args.base_url.strip()
     api_key = args.api_key.strip() if args.api_key else None
-    log_dir = args.log_dir.strip() or None
-
     cli_config = parse_url_config(args.default_url_config)
     if args.model:
         cli_config["model"] = args.model
+    log_info = (
+        f"Experiment root: {args.output_root or cli_config.get('exp_root') or 'auto (see --help)'}"
+        if agent_api
+        else f"Eval logs: {args.output_root or 'disabled'}; filenames use the Panda prompt hash."
+    )
     request_bearer_status = (
         "ignored" if args.disable_auth else "forwarded to upstream when present"
     )
@@ -429,7 +451,7 @@ def _serve(create_app, hijack_path, description, example_config):
         [{hijack_path}_api] listening on http://{args.host}:{args.port}
         Routes: /{hijack_path}/v1/* and /{hijack_path}/{{url_config}}/v1/*
         Route options override --default_url_config and --model; see --help for supported keys.
-        Eval logs: {log_dir or "disabled"}; filenames use the Panda prompt hash.
+        {log_info}
         Request Bearer: {request_bearer_status}
         Examples:
           curl http://{args.host}:{args.port}/{hijack_path}/{example_config}/v1/models
@@ -437,13 +459,7 @@ def _serve(create_app, hijack_path, description, example_config):
         """).strip()
     print(startup_message)
 
-    app = create_app(
-        base_url=base_url,
-        api_key=api_key,
-        cli_config=cli_config,
-        disable_auth=args.disable_auth,
-        log_dir=log_dir,
-    )
+    app = create_app(base_url, api_key, cli_config, args.disable_auth, args.output_root)
     app.run(
         host=args.host,
         port=args.port,

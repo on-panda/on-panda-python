@@ -1,7 +1,7 @@
 r"""OpenAI-compatible chat completions backed by CorrectingAgent.
 
     python -m onpanda.server.correcting_agent_api --base_url http://localhost:9200/v1 \
-        --default_url_config chat.model@tool-calling-cm,max_replacement_tokens@1
+        --exp_root ./experiment --default_url_config chat.model@tool-calling-cm,max_replacement_tokens@1
 
 POST to /correcting_agent/v1/chat/completions, or override options on the route:
     /correcting_agent/mode@pass_at_k,eval_name@demo,rollout_num@3/v1/chat/completions
@@ -9,22 +9,46 @@ POST to /correcting_agent/v1/chat/completions, or override options on the route:
 Options: model, name_or_path (policy tokenizer/template), rollout_num (5), mode
 (till_good, best_of_n, pass_at_k), iid_sampling, eval_name, allow_repeat,
 rerun_bypass, max_replacement_tokens (1), max_correction_attempts (5),
-correction_scope (last_assistant only; ignored for IID), and extra_context (a CM hint,
-not a policy kwarg).
+correction_scope (last_assistant only; ignored for IID), exp_root, and run_id.
+
+Under exp_root, put per-task hints in extra_context/[subdir/]<prompt_hash>.extra.json.
+Set its extra_context_content field to a string or a list of OpenAI content items.
+Hash the messages through the last user/system (inclusive); with nonempty tools,
+hash [messages, tools] instead. Use mxlm.hash_object_sha256_base64, then URL-quote
+with safe="" for the filename. With run_id, only extra_context/by_run_id/<run_id>.extra.json
+is looked up, at request time. Use a string ID like run-001: mxlm parses URL values
+such as 001 and true as numbers and booleans. run_id is not supported with pass_at_k.
+
+Each correction writes log files under eval_log/<eval_name>/, mirroring the
+matched hint's relative path (just <prompt_hash> if no hint matched).
+eval_name defaults to default_eval and is required for pass_at_k.
+Use a new eval_name when changing grading or sampling settings.
+
 Set name_or_path explicitly to continue policy reasoning or tool calls.
 chat.model and chat sampling options configure the CM, which defaults to the policy
 model/upstream. Only server configuration may set CM connection details, base_cm_traj
-(including tool_configs), or tool executors. Policy tools are schemas, never executed.
+(including tool_configs), or tool executors.
 
 As on the legacy route, iterative_correction in the response holds the run log
 (or a cached-candidate notice). All modes use a single correcting_trajectory
 (messages, CM tool schemas and optional loop_finish_reason, not live sessions or tool_configs).
 """
 
+import json
+import os
+import warnings
+from itertools import count
+from pathlib import Path
+from urllib.parse import quote
+
 import mxlm
 
 from onpanda.correcting_model.correction_call.trajectory import policy_prompt_length
-from onpanda.server.iterative_correction_api import _create_correction_app, _serve
+from onpanda.server.iterative_correction_api import (
+    _create_correction_app,
+    _prompt_hash,
+    _serve,
+)
 
 _URL_OPTIONS = {
     "model",
@@ -38,7 +62,8 @@ _URL_OPTIONS = {
     "max_replacement_tokens",
     "max_correction_attempts",
     "correction_scope",
-    "extra_context",
+    "exp_root",
+    "run_id",
     "chat",
 }
 _CHAT_OPTIONS = {
@@ -53,6 +78,67 @@ _CHAT_OPTIONS = {
     "presence_penalty",
     "reasoning_effort",
 }
+
+
+def _exp_root(value):
+    if value is None:
+        value = (
+            "."
+            if Path("eval_log").is_dir() or Path("extra_context").is_dir()
+            else "/tmp/agent_correcting_api"
+        )
+    return Path(value).expanduser().resolve()
+
+
+_EXTRA_CONTEXT_PATHS = {}
+
+
+def _index_extra_context(directory):
+    paths = {}
+    duplicates = 0
+    for parent, dirs, files in os.walk(directory):
+        if Path(parent) == directory and "by_run_id" in dirs:
+            dirs.remove("by_run_id")
+        dirs.sort()
+        for name in files:
+            if name.endswith(".extra.json"):
+                key = name.removesuffix(".extra.json")
+                if key in paths:
+                    duplicates += 1
+                else:
+                    paths[key] = Path(parent, name)
+    if duplicates:
+        warnings.warn(
+            f"Ignored {duplicates} duplicate prompt hash file(s) under {directory}"
+        )
+    _EXTRA_CONTEXT_PATHS[directory] = paths
+
+
+def get_extra_context(url_config, prompt):
+    """Look up a chat request's hint and return its extensionless relative log prefix."""
+    directory = _exp_root(url_config.get("exp_root")) / "extra_context"
+    messages = prompt["messages"]
+    end = len(messages)
+    while end and messages[end - 1]["role"] not in ("user", "system"):
+        end -= 1
+    prompt_hash = quote(_prompt_hash(messages[:end], prompt.get("tools")), safe="")
+    if url_config.get("run_id") is not None:
+        path = directory / "by_run_id" / f"{url_config['run_id']}.extra.json"
+        if not path.is_file():
+            path = None
+    else:
+        if directory not in _EXTRA_CONTEXT_PATHS:
+            _index_extra_context(directory)
+        path = _EXTRA_CONTEXT_PATHS[directory].get(prompt_hash)
+    if path is None:
+        return dict(extra_context_content=None, relative_prefix=prompt_hash)
+    with path.open(encoding="utf-8") as f:
+        return dict(
+            extra_context_content=json.load(f)["extra_context_content"],
+            relative_prefix=path.relative_to(directory)
+            .as_posix()
+            .removesuffix(".extra.json"),
+        )
 
 
 def _validate_request(body, url_config):
@@ -124,9 +210,10 @@ def _run_correction(config, chat_policy, messages, tools, **options):
     policy_traj = {"messages": messages}
     if tools is not None:
         policy_traj["tools"] = tools
+    context = get_extra_context(config, policy_traj)
     with mxlm.AgentSession(chat_policy, policy_traj) as policy:
         corrected = agent.iterative_correction(
-            policy, extra_context=config.get("extra_context"), **options
+            policy, extra_context=context["extra_context_content"], **options
         )
 
     prompt = [_prompt_message(m) for m in messages[: policy_prompt_length(messages)]]
@@ -134,16 +221,58 @@ def _run_correction(config, chat_policy, messages, tools, **options):
         histories = (d["messages"] for d in corrected["panda_json"]["dialogs"].values())
     else:
         histories = [corrected["corrected_messages"]]
-    return corrected, [_completion_for(prompt, candidate) for candidate in histories]
+    candidates = [_completion_for(prompt, candidate) for candidate in histories]
+
+    eval_name = str(config.get("eval_name") or "default_eval")
+    prefix = (
+        _exp_root(config["exp_root"])
+        / "eval_log"
+        / eval_name
+        / context["relative_prefix"]
+    )
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    eval_config = dict(config, **options, eval_name=eval_name)
+    eval_config.pop("tool_name_to_call", None)
+    eval_config["chat"] = {
+        k: v for k, v in chat.items() if k not in ("api_key", "parser")
+    }
+    eval_log = dict(
+        corrected=corrected,
+        config=eval_config,
+        policy_config=chat_policy.default_kwargs,
+    )
+    for idx in count():
+        stem = f"{prefix}.idx{idx}"
+        try:
+            with open(stem + ".eval.json", "x", encoding="utf-8") as f:
+                json.dump(eval_log, f, ensure_ascii=False, indent=2)
+        except FileExistsError:
+            continue
+        break
+    for suffix, key in (
+        ("correcting", "correcting_trajectory"),
+        ("policy", "panda_json"),
+    ):
+        with open(f"{stem}.{suffix}.panda.json", "x", encoding="utf-8") as f:
+            json.dump(corrected[key], f, ensure_ascii=False, indent=2)
+    return corrected, candidates
 
 
-def create_onpanda_app(base_url, api_key, cli_config, disable_auth=False, log_dir=None):
+def create_onpanda_app(
+    base_url, api_key, cli_config, disable_auth=False, exp_root=None
+):
+    if "extra_context" in cli_config:
+        raise ValueError(
+            "Provide per-task hints via extra_context/*.extra.json files, not URL config"
+        )
+    root = _exp_root(exp_root if exp_root is not None else cli_config.get("exp_root"))
+    _index_extra_context(root / "extra_context")
     return _create_correction_app(
         base_url,
         api_key,
-        cli_config,
+        dict(cli_config, exp_root=str(root)),
         disable_auth,
-        log_dir,
+        log_dir=None,
         hijack_path="correcting_agent",
         run_correction=_run_correction,
         validate_request=_validate_request,

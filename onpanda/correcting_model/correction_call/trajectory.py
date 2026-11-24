@@ -17,6 +17,18 @@ with mximport.inpkg():
 response_template = CorrectionCallResponseTemplate()
 
 
+def append_extra_context(content, extra_context):
+    """Append per-policy text or OpenAI content items to a rendered CM user message."""
+    if extra_context is None:
+        return
+    content[-1]["text"] += "\n\n<correcting_prompt>\n## 本轮 Correcting 的补充信息\n"
+    if isinstance(extra_context, list):
+        content.extend(deepcopy(extra_context))
+        content.append(dict(type="text", text="\n</correcting_prompt>"))
+    else:
+        content[-1]["text"] += extra_context + "\n</correcting_prompt>"
+
+
 def build_initial_cm_traj(
     policy_traj,
     base_cm_traj=None,
@@ -25,36 +37,36 @@ def build_initial_cm_traj(
 ):
     """Build the initial CM trajectory for dialog 1, marking its correction scope in place.
 
-    base_cm_traj can supply shared instructions, few-shot turns and other tools. It
-    must not include correct_once; this builder registers it. extra_context is optional
-    text specific to this policy trajectory, after the complete policy context.
+    If base_cm_traj declares correct_once in tools or tool_configs, keep its tools
+    and system messages as supplied. Otherwise add the default tool and prompt.
+    extra_context is optional per-policy text or a list of content items.
     """
 
     cm_traj = deepcopy(base_cm_traj) if base_cm_traj is not None else {}
-    marker = "<correcting_prompt>"
-    for message in cm_traj.setdefault("messages", []):
-        if message["role"] != "system":
-            continue
-        if isinstance(message["content"], str):
-            if marker not in message["content"]:
-                message["content"] = marker + "\n" + message["content"]
-        elif not any(
-            item["type"] == "text" and marker in item["text"]
-            for item in message["content"]
-        ):
-            message["content"].insert(0, dict(type="text", text=marker + "\n"))
-    cm_traj["messages"].insert(
-        0,
-        dict(
-            role="system",
-            content=system_prompt_cn,
-        ),
-    )
-    cm_traj.setdefault("tool_configs", []).append(
-        dict(deepcopy(correct_once_tool_cn), require_approval="always")
-    )
-    if "tools" in cm_traj:
-        cm_traj["tools"].append(deepcopy(correct_once_tool_cn))
+    messages = cm_traj.setdefault("messages", [])
+    if not any(
+        tool.get("function", {}).get("name") == "correct_once"
+        for field in ("tools", "tool_configs")
+        for tool in cm_traj.get(field, [])
+    ):
+        marker = "<correcting_prompt>"
+        for message in messages:
+            if message["role"] != "system":
+                continue
+            if isinstance(message["content"], str):
+                if marker not in message["content"]:
+                    message["content"] = marker + "\n" + message["content"]
+            elif not any(
+                item["type"] == "text" and marker in item["text"]
+                for item in message["content"]
+            ):
+                message["content"].insert(0, dict(type="text", text=marker + "\n"))
+        messages.insert(0, dict(role="system", content=system_prompt_cn))
+        cm_traj.setdefault("tool_configs", []).append(
+            dict(deepcopy(correct_once_tool_cn), require_approval="always")
+        )
+        if "tools" in cm_traj:
+            cm_traj["tools"].append(deepcopy(correct_once_tool_cn))
 
     text = ""
     if policy_traj.get("tools"):
@@ -65,11 +77,8 @@ def build_initial_cm_traj(
         )
     cm_content = render_dialog(policy_traj, 1, [], correction_scope)
     cm_content[0]["text"] = text + "### Policy Model Messages\n" + cm_content[0]["text"]
-    if extra_context is not None:
-        cm_content[-1][
-            "text"
-        ] += f"\n\n{marker}\n## 本轮 Correcting 的补充信息\n{extra_context}\n</correcting_prompt>"
-    cm_traj["messages"].append(dict(role="user", content=cm_content))
+    append_extra_context(cm_content, extra_context)
+    messages.append(dict(role="user", content=cm_content))
     return cm_traj
 
 

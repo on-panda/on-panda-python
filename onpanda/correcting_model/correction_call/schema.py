@@ -54,7 +54,8 @@ correct_once_tool_cn = {
     - 在做到和 location_left 连贯的情况下，replacement_text 第一个 token 应该包含纠正方向的关键信息，而 location_right 的第一个 token 应该正是首个明显不恰当的 token，或则值得修改的无效 reasoning 尝试。所以，correction 前后的分叉点都应包含关键信息，replacement_text 和 location_right 开头位置的 token 不能是没有信息量的 token。
     - 分叉点上的一对 token（原 token 与 replacement_text 的首 token）会直接作为 policy 的训练信号。如果分叉落在 "It" 与 "This" 这种两边都可接受的 token 上，信号就是噪声，还白白丢掉了本可保留的正确前缀。
 - 每次只提交一次 correct_once，justification 简要解释首个不恰当之处及修改方向
-- 如果可修改范围内都没有问题，提交 is_good=true，并在 justification 简要说明判断依据，其他参数可不填写
+- 如果可修改范围内都没有问题，必须提交 is_good=true 做归档，并在 justification 简要说明判断依据，其他参数可不填写
+    - 只有 tool response message 告知结束了才能停止 tool_calls 结束回答；不要因为纠正后的数据没有问题了就忘记调用 is_good=true，而直接停止回答
 
 ## 消息、Reasoning 与 Tool Calls 的定制格式
 - policy 消息形如 <｜CM｜message role="assistant" index="5" correction="1">；index 是原 policy messages 的 1-based 全局序号
