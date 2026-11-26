@@ -15,12 +15,15 @@ Under exp_root, put per-task hints in extra_context/[subdir/]<prompt_hash>.extra
 Set its extra_context_content field to a string or a list of OpenAI content items.
 Hash the messages through the last user/system (inclusive); with nonempty tools,
 hash [messages, tools] instead. Use mxlm.hash_object_sha256_base64, then URL-quote
-with safe="" for the filename. With run_id, only extra_context/by_run_id/<run_id>.extra.json
-is looked up, at request time. Use a string ID like run-001: mxlm parses URL values
-such as 001 and true as numbers and booleans. run_id is not supported with pass_at_k.
+with safe="" for the filename. With run_id, read extra_context/by_run_id/<run_id>.extra.json
+on the first request only. Reuse this URL for one rollout's tool turns, then use a
+new ID for the next rollout. Use a string ID like run-001: mxlm parses URL values
+such as 001 and true as numbers and booleans. run_id requires last_assistant
+and is not supported with pass_at_k.
 
 Each correction writes log files under eval_log/<eval_name>/, mirroring the
-matched hint's relative path (just <prompt_hash> if no hint matched).
+matched hint's relative path (just <prompt_hash> if no hint matched). A run_id
+writes once, on stop, under by_run_id/<run_id> even without a hint.
 eval_name defaults to default_eval and is required for pass_at_k.
 Use a new eval_name when changing grading or sampling settings.
 
@@ -30,13 +33,17 @@ model/upstream. Only server configuration may set CM connection details, base_cm
 (including tool_configs), or tool executors.
 
 As on the legacy route, iterative_correction in the response holds the run log
-(or a cached-candidate notice). All modes use a single correcting_trajectory
+(or a cached-candidate notice); it is null while a run awaits external tools.
+All modes use a single correcting_trajectory
 (messages, CM tool schemas and optional loop_finish_reason, not live sessions or tool_configs).
 """
 
 import json
 import os
+import threading
 import warnings
+from collections import Counter
+from contextlib import closing
 from itertools import count
 from pathlib import Path
 from urllib.parse import quote
@@ -117,21 +124,25 @@ def _index_extra_context(directory):
 def get_extra_context(url_config, prompt):
     """Look up a chat request's hint and return its extensionless relative log prefix."""
     directory = _exp_root(url_config.get("exp_root")) / "extra_context"
-    messages = prompt["messages"]
-    end = len(messages)
-    while end and messages[end - 1]["role"] not in ("user", "system"):
-        end -= 1
-    prompt_hash = quote(_prompt_hash(messages[:end], prompt.get("tools")), safe="")
     if url_config.get("run_id") is not None:
-        path = directory / "by_run_id" / f"{url_config['run_id']}.extra.json"
+        run_id = str(url_config["run_id"])
+        if not run_id or run_id in (".", "..") or Path(run_id).name != run_id:
+            raise ValueError("run_id must be a single filename component")
+        prefix = f"by_run_id/{run_id}"
+        path = directory / f"{prefix}.extra.json"
         if not path.is_file():
             path = None
     else:
+        messages = prompt["messages"]
+        end = len(messages)
+        while end and messages[end - 1]["role"] not in ("user", "system"):
+            end -= 1
+        prefix = quote(_prompt_hash(messages[:end], prompt.get("tools")), safe="")
         if directory not in _EXTRA_CONTEXT_PATHS:
             _index_extra_context(directory)
-        path = _EXTRA_CONTEXT_PATHS[directory].get(prompt_hash)
+        path = _EXTRA_CONTEXT_PATHS[directory].get(prefix)
     if path is None:
-        return dict(extra_context_content=None, relative_prefix=prompt_hash)
+        return dict(extra_context_content=None, relative_prefix=prefix)
     with path.open(encoding="utf-8") as f:
         return dict(
             extra_context_content=json.load(f)["extra_context_content"],
@@ -174,7 +185,8 @@ def _prompt_message(message):
     return message
 
 
-def _completion_for(prompt, candidate):
+def _completion_for(messages, candidate):
+    prompt = [_prompt_message(m) for m in messages[: policy_prompt_length(messages)]]
     if (
         candidate[-1].get("role") != "assistant"
         or [_prompt_message(m) for m in candidate[: policy_prompt_length(candidate)]]
@@ -186,11 +198,11 @@ def _completion_for(prompt, candidate):
     return candidate[-1]
 
 
-def _run_correction(config, chat_policy, messages, tools, **options):
+def _prepare_correction(config, chat_policy, messages, tools, iid_sampling):
     from onpanda.correcting_model.correcting_agent import CorrectingAgent
 
     correction_scope = config.get("correction_scope", "last_assistant")
-    if not options.get("iid_sampling") and correction_scope != "last_assistant":
+    if not iid_sampling and correction_scope != "last_assistant":
         raise ValueError("Chat completions require correction_scope='last_assistant'")
 
     chat = dict(config.get("chat", {}))
@@ -211,18 +223,10 @@ def _run_correction(config, chat_policy, messages, tools, **options):
     if tools is not None:
         policy_traj["tools"] = tools
     context = get_extra_context(config, policy_traj)
-    with mxlm.AgentSession(chat_policy, policy_traj) as policy:
-        corrected = agent.iterative_correction(
-            policy, extra_context=context["extra_context_content"], **options
-        )
+    return agent, mxlm.AgentSession(chat_policy, policy_traj), chat, context
 
-    prompt = [_prompt_message(m) for m in messages[: policy_prompt_length(messages)]]
-    if options["mode"] == "pass_at_k":
-        histories = (d["messages"] for d in corrected["panda_json"]["dialogs"].values())
-    else:
-        histories = [corrected["corrected_messages"]]
-    candidates = [_completion_for(prompt, candidate) for candidate in histories]
 
+def _write_run_log(config, options, chat, chat_policy, context, corrected):
     eval_name = str(config.get("eval_name") or "default_eval")
     prefix = (
         _exp_root(config["exp_root"])
@@ -255,7 +259,66 @@ def _run_correction(config, chat_policy, messages, tools, **options):
     ):
         with open(f"{stem}.{suffix}.panda.json", "x", encoding="utf-8") as f:
             json.dump(corrected[key], f, ensure_ascii=False, indent=2)
+
+
+def _run_correction(config, chat_policy, messages, tools, **options):
+    agent, policy, chat, context = _prepare_correction(
+        config, chat_policy, messages, tools, options.get("iid_sampling", False)
+    )
+    with policy:
+        corrected = agent.iterative_correction(
+            policy, extra_context=context["extra_context_content"], **options
+        )
+    if options["mode"] == "pass_at_k":
+        histories = (d["messages"] for d in corrected["panda_json"]["dialogs"].values())
+    else:
+        histories = [corrected["corrected_messages"]]
+    candidates = [_completion_for(messages, candidate) for candidate in histories]
+    _write_run_log(config, options, chat, chat_policy, context, corrected)
     return corrected, candidates
+
+
+def _external_run(config, chat_policy, messages, tools, **options):
+    """Keep one policy loop open between completions; send it the next HTTP turn."""
+    agent, policy, chat, context = _prepare_correction(
+        config, chat_policy, messages, tools, options.get("iid_sampling", False)
+    )
+    with (
+        policy,
+        closing(
+            agent._policy_turns(policy, context["extra_context_content"], **options)
+        ) as turns,
+    ):
+        while True:
+            try:
+                pending = next(turns)
+            except StopIteration as done:
+                corrected = done.value
+                break
+            action = _completion_for(messages, pending.trajectory["messages"])
+            next_chat, messages, tools = yield action
+            results = []
+            for message in reversed(messages):
+                if message["role"] == "assistant":
+                    break
+                if message["role"] == "tool":
+                    results.append(message)
+            calls = action["tool_calls"]
+            expected = Counter(call.get("id") for call in calls)
+            provided = Counter(
+                m["tool_call_id"] for m in results if m.get("tool_call_id") is not None
+            )
+            if len(results) != len(calls) or provided - expected:
+                raise ValueError(
+                    "Tool results do not match this run_id's pending tool calls"
+                )
+            # The harness owns the prompt and executes tools; never replay them here.
+            pending.chat_api = next_chat
+            pending.trajectory.update(messages=messages, tools=tools or [])
+            pending.run_agentic_loop(max_turns=1)
+    candidate = _completion_for(messages, corrected["corrected_messages"])
+    _write_run_log(config, options, chat, chat_policy, context, corrected)
+    return corrected, [candidate]
 
 
 def create_onpanda_app(
@@ -267,6 +330,48 @@ def create_onpanda_app(
         )
     root = _exp_root(exp_root if exp_root is not None else cli_config.get("exp_root"))
     _index_extra_context(root / "extra_context")
+    # None reserves a run while its request is in flight.
+    runs = {}
+    lock = threading.Lock()
+
+    def run_correction(config, chat_policy, messages, tools, **options):
+        if config.get("run_id") is None:
+            return _run_correction(config, chat_policy, messages, tools, **options)
+        key = (
+            _exp_root(config["exp_root"]),
+            str(config.get("eval_name") or "default_eval"),
+            str(config["run_id"]),
+            chat_policy.api_key,
+        )
+        with lock:
+            if key in runs and runs[key] is None:
+                raise ValueError("Another request for this run_id is in flight")
+            run = runs.get(key)
+            runs[key] = None
+        paused = False
+        try:
+            if config.get("correction_scope", "last_assistant") != "last_assistant":
+                raise ValueError("run_id requires correction_scope='last_assistant'")
+            if run is None:
+                run = _external_run(config, chat_policy, messages, tools, **options)
+                message = next(run)
+            else:
+                message = run.send((chat_policy, messages, tools))
+            paused = True
+            return None, [message]
+        except StopIteration as done:
+            return done.value
+        except BaseException:
+            if run is not None:
+                run.close()
+            raise
+        finally:
+            with lock:
+                if paused:
+                    runs[key] = run
+                else:
+                    del runs[key]
+
     return _create_correction_app(
         base_url,
         api_key,
@@ -274,7 +379,7 @@ def create_onpanda_app(
         disable_auth,
         log_dir=None,
         hijack_path="correcting_agent",
-        run_correction=_run_correction,
+        run_correction=run_correction,
         validate_request=_validate_request,
     )
 

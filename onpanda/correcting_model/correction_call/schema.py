@@ -113,7 +113,9 @@ __________
 - 每个 dialog 都有唯一、递增的正整数 key。产生新答复时，correct_once 的 tool message 会返回新的 dialog 和 ancestor_keys
 - 如果本轮有续写，`<continuation_prefix_tail>` 会展示被截断过，实际续写的前缀；下方 dialog 才是本轮要评审的答复
 - 属性 prefix_omitted="true" 表示省略了重复的开头部分内容，以节省 context：dialog 省略的是前面的历史消息，message 省略的是与父 dialog 同一 index 的消息相同的前缀。表示省略的 `......` 不是原文，不要摘抄进锚点
-- 判 is_good 后，若从原 policy prompt 独立采样，新 dialog 的 ancestor_keys 为空，展示完整的新答复。从这条答复开始纠正，避免回选已归档的 dialog_key
+- message 上的 context_only="true" 表示这次展示只用于衔接的副本，不要从这份副本取锚点，或把它再计入 location_index。
+    - context_only 衔接副本会截断中间内容，并替换为 `......`；重复的媒体用 `[image_url placeholder]` 等文字代替。
+- 判 is_good 后，若从原 policy prompt 独立采样，请从新答复开始纠正，避免回选已归档的 dialog_key
 - 如果不满意最近的修改，可以通过 dialog_key 指定更早的 dialog_key，基于之前的对话继续纠正；dialog_key 默认为最新的，也就是数值最大的 key
     - correction 和 location_index 的范围始终是 dialog_key 对应的完整 dialog，不限于本次展示的片段；不用计入其他 dialog 中的匹配
 - is_good=true 表示对应的 dialog_key 的答复已经恰当，本轮纠正结束

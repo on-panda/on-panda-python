@@ -2,6 +2,7 @@
 
 import json
 import time
+from contextlib import ExitStack, closing
 from copy import deepcopy
 from uuid import uuid4
 
@@ -50,8 +51,33 @@ def _generate_new_dialog(messages, tools, policy_chat):
     )
 
 
+def _dialog_feedback(dialogs, key, scope, note, **render_options):
+    ancestors = []
+    operations = dialogs[key]["operations"]
+    while operations and "parent" in operations[0]:
+        parent = int(operations[0]["parent"])
+        ancestors.append(parent)
+        operations = dialogs[parent]["operations"]
+    content = render_dialog(dialogs[key], key, ancestors[::-1], scope, **render_options)
+    content[0]["text"] = (
+        f"<correcting_prompt>\n{note}\n</correcting_prompt>\n\n" + content[0]["text"]
+    )
+    return content[0]["text"] if len(content) == 1 else content
+
+
+def _drive_policy_turns(turns):
+    """Run each yielded policy tool batch locally and return the generator's final result."""
+    with closing(turns):
+        while True:
+            try:
+                policy = next(turns)
+            except StopIteration as done:
+                return done.value
+            policy.run_agentic_loop(auto_approve_run_num=1, max_turns=1)
+
+
 class CorrectingAgent:
-    """One CM conversation per iterative_correction call, shared across all policy dialogs."""
+    """One CM conversation for all policy candidates and tool rounds of a run."""
 
     def __init__(
         self,
@@ -70,7 +96,9 @@ class CorrectingAgent:
         self.tool_name_to_call = tool_name_to_call
         self.max_correction_attempts = max_correction_attempts
 
-    def correct(self, correcting_session, dialogs, tool_content=None):
+    def correct(
+        self, correcting_session, dialogs, tool_content=None, *, selectable_keys=None
+    ):
         """Request one correct_once decision and log it on the dialog it evaluates."""
         result = correcting_session.run_agentic_loop(
             new_messages=(
@@ -95,7 +123,12 @@ class CorrectingAgent:
             key = arguments.get("dialog_key", key)
             feedback = None
             if type(key) is not int or key not in dialogs:
-                feedback = f"dialog_key={key!r} 不存在，可选值：{list(dialogs)}"
+                feedback = f"dialog_key={key!r} 不存在"
+            elif selectable_keys is not None and key not in selectable_keys:
+                # TODO: Allow relabeling an archived dialog's is_good, but never editing its messages.
+                feedback = f"dialog_key={key} 在本轮不可选择、编辑或评价"
+            if feedback:
+                feedback += f"，可选值：{list(dialogs if selectable_keys is None else selectable_keys)}"
                 key = None
             arguments_text = json.dumps(arguments, ensure_ascii=False, indent=2)
 
@@ -138,10 +171,16 @@ class CorrectingAgent:
         tool_content=None,
         *,
         allow_rollout=True,
+        selectable_keys=None,
     ):
         """Review once (retry a missed location) and create at most one policy candidate."""
         for _ in range(self.max_correction_attempts):
-            decision = self.correct(correcting_session, dialogs, tool_content)
+            decision = self.correct(
+                correcting_session,
+                dialogs,
+                tool_content,
+                selectable_keys=selectable_keys,
+            )
             key, record = decision["dialog_key"], decision["correction"]
             location = record["messages_location"]
             if not location.get("not_found") or (not allow_rollout and key is not None):
@@ -159,6 +198,9 @@ class CorrectingAgent:
                 dialog_key=key,
                 corrected_messages=parent["messages"],
                 is_good=bool(location.get("is_good")),
+                find_feedback=location.get("find_feedback")
+                if location.get("not_found")
+                else None,
                 tool_content=None,
             )
         tools = parent["tools"]
@@ -169,7 +211,7 @@ class CorrectingAgent:
                 parent["messages"][:-1], tools, policy_chat
             )
             note = (
-                "- 未定位到修改位置，未应用 replacement_text。\n"
+                f"- {location['find_feedback']}。未定位到修改位置，未应用 replacement_text。\n"
                 f"- policy model 已基于 dialog_key={key} 重新生成本轮 assistant 答复。"
             )
         else:
@@ -188,6 +230,8 @@ class CorrectingAgent:
                 f"- 已在 dialog_key={key} 的 assistant 消息（index={fork + 1}）中定位到修改位置。\n"
                 f"- 系统按 max_replacement_tokens={self.max_replacement_tokens} 截取 replacement_text。"
             )
+            if fork < policy_prompt_length(parent["messages"]):
+                note += "\n- 修改点之后的历史消息已截断。以下只展示分叉处的新答复，尚未执行它的工具调用。"
             if messages[-1].get("finish_reason") not in ("stop", "tool_calls"):
                 continuation_prefix = record["truncated_continue_prefix"]
                 note += "下方先示意续写起点，再展示 policy model 续写后的答复。"
@@ -209,23 +253,18 @@ class CorrectingAgent:
         child = max(dialogs) + 1
         dialogs[child] = child_dialog
         record["corrected_dialog_key"] = child
-        ancestors = [key]
-        while dialogs[key]["operations"] and "parent" in dialogs[key]["operations"][0]:
-            key = int(dialogs[key]["operations"][0]["parent"])
-            ancestors.append(key)
-        (content,) = render_dialog(
-            dialogs[child],
-            child,
-            ancestors[::-1],
-            self.correction_scope,
-            last_turn_only=True,
-            rejected_message=rejected_message,
-            continuation_prefix=continuation_prefix,
-        )
         return dict(
             dialog_key=child,
-            corrected_messages=dialogs[child]["messages"],
-            tool_content=f"<correcting_prompt>\n{note}\n</correcting_prompt>\n\n{content['text']}",
+            corrected_messages=child_dialog["messages"],
+            tool_content=_dialog_feedback(
+                dialogs,
+                child,
+                self.correction_scope,
+                note,
+                last_turn_only=True,
+                rejected_message=rejected_message,
+                continuation_prefix=continuation_prefix,
+            ),
         )
 
     def iterative_correction_till_good(
@@ -250,134 +289,345 @@ class CorrectingAgent:
         mode="till_good",
         iid_sampling=False,
     ):
-        """Review policy dialogs in one CM conversation without changing the policy session.
+        """Review candidates for one policy turn without changing the policy session.
 
-        A good verdict ends the current round. Multi-candidate modes sample the next
-        root from the original policy prompt and present it in the same CM history.
-        Only till_good can correct earlier turns. The returned CM trajectory is a snapshot.
-        extra_context is per-task text or content items for the CM and judge only.
+        With scope 'all', a historical edit forks at that assistant. Later tool
+        calls are neither executed nor replayed.
+        """
+        return _drive_policy_turns(
+            self._policy_turns(
+                policy_session,
+                extra_context,
+                rollout_num,
+                mode,
+                iid_sampling,
+                single_turn=True,
+            )
+        )
+
+    def run_policy_loop(
+        self,
+        policy_session,
+        extra_context=None,
+        rollout_num=5,
+        mode="till_good",
+        iid_sampling=False,
+    ):
+        """Review a policy's actions and execute selected tool calls in the open session.
+
+        rollout_num counts the first draft, corrections and independent samples.
+        A new tool round gets a dialog snapshot but does not spend a trajectory slot.
+        candidate_dialog_keys lists branch tips, not those intermediate snapshots.
+        With last_assistant, best_of_n instead ranks N replies per round; pass_at_k is unsupported.
+        With after_last_user, independent roots need equivalent isolated environments;
+        adopting a different executed tool history requires the host's restore hook.
+        A winner is adopted as judged, even if it has pending calls. Without a winner
+        (pass_at_k), all sampling runs on clones and the caller's session is unchanged.
+        """
+        return _drive_policy_turns(
+            self._policy_turns(
+                policy_session, extra_context, rollout_num, mode, iid_sampling
+            )
+        )
+
+    def _policy_turns(
+        self,
+        policy_session,
+        extra_context=None,
+        rollout_num=5,
+        mode="till_good",
+        iid_sampling=False,
+        *,
+        single_turn=False,
+    ):
+        """Yield the selected session before executing its pending policy tools.
+
+        Resume after the driver has added the tool results and one new policy reply
+        to that same session. Return the correction result when sampling is finished.
         """
         if mode not in ("till_good", "best_of_n", "pass_at_k"):
             raise ValueError(f"Unknown iterative_correction mode: {mode}")
-        if not iid_sampling and mode != "till_good":
-            assert (
-                self.correction_scope == "last_assistant"
-            ), f"{mode} requires correction_scope='last_assistant'"
-        assert rollout_num > 0 and self.max_correction_attempts > 0
-        policy_chat = policy_session.chat_api
-        messages = policy_session.trajectory["messages"]
-        tools = policy_session.trajectory.get("tools", [])
-        if messages[-1]["role"] == "assistant":
-            first = _panda_dialog(messages, tools, {}, policy_chat)
+        scope = self.correction_scope
+        if single_turn:
+            if not iid_sampling and mode != "till_good":
+                assert scope == "last_assistant", (
+                    f"{mode} requires correction_scope='last_assistant'"
+                )
         else:
-            first = _generate_new_dialog(messages, tools, policy_chat)
-        dialogs = {1: first}
-        cm_traj = build_initial_cm_traj(
-            first,
-            self.base_cm_traj,
-            extra_context,
-            None if iid_sampling else self.correction_scope,
+            assert scope in ("last_assistant", "after_last_user"), scope
+            if mode == "pass_at_k" and scope == "last_assistant":
+                raise ValueError(
+                    "run_policy_loop pass_at_k requires correction_scope='after_last_user'"
+                )
+        assert rollout_num > 0 and self.max_correction_attempts > 0
+        whole_trajectory = not single_turn and scope == "after_last_user"
+        per_turn_batch = not whole_trajectory and mode != "till_good"
+        initial = (
+            policy_session.clone() if whole_trajectory and mode != "till_good" else None
         )
-        prompt_length = policy_prompt_length(first["messages"])
-        prompt = first["messages"][:prompt_length]
-        with mxlm.AgentSession(
-            self.chat_correcting, cm_traj, self.tool_name_to_call
-        ) as session:
+        result = dict(
+            iterative_correction_mode=mode,
+            policy_model_name=policy_session.chat_api.model,
+            correcting_model_name=self.chat_correcting.model,
+            rollout_num=rollout_num,
+        )
+        with ExitStack() as sessions:
+            policy = (
+                sessions.enter_context(initial.clone())
+                if whole_trajectory and mode == "pass_at_k"
+                else policy_session
+            )
+            messages = policy.trajectory["messages"]
+            tools = policy.trajectory.get("tools", [])
+            first = (
+                _panda_dialog(messages, tools, {}, policy.chat_api)
+                if messages[-1]["role"] == "assistant"
+                else _generate_new_dialog(messages, tools, policy.chat_api)
+            )
+            dialogs = {1: first}
+            branch_tips = [1]
+            turn_first = key = 1
+            cm_traj = build_initial_cm_traj(
+                first, self.base_cm_traj, extra_context, None if iid_sampling else scope
+            )
+            cm = sessions.enter_context(
+                mxlm.AgentSession(self.chat_correcting, cm_traj, self.tool_name_to_call)
+            )
             if not iid_sampling:
                 adapter_policy = FindAndReplaceCorrectionAdapter(
-                    tokenizer=policy_chat.name_or_path,
-                    response_template=policy_chat.response_template,
+                    tokenizer=policy.chat_api.name_or_path,
+                    response_template=policy.chat_api.response_template,
                     max_replacement_tokens=self.max_replacement_tokens,
                 )
-            key = 1
             tool_content = None
+
+            # Identify executions, not payloads: two isolated calls may both return "ok".
+            initial_tool_runs = (0,) * sum(m["role"] == "tool" for m in messages)
+            tool_runs = {1: initial_tool_runs}
+            session_tool_runs = {}
+
+            def adopt(session, key):
+                dialog = dialogs[key]
+                if session_tool_runs.get(id(session), initial_tool_runs) != tool_runs[key]:
+                    session.restore(dialog)
+                session_tool_runs[id(session)] = tool_runs[key]
+                session.trajectory["messages"] = deepcopy(dialog["messages"])
+                session.trajectory["loop_finish_reason"] = (
+                    "tool_calls"
+                    if session.pending_tool_calls
+                    else dialog["messages"][-1].get("finish_reason", "stop")
+                )
+
+            def select(keys):
+                candidates = [dialogs[k]["messages"] for k in keys]
+                judge_scope = (
+                    "after_last_user" if whole_trajectory else "last_assistant"
+                )
+                prefix = policy_prompt_length(candidates[0], judge_scope)
+                prompt = candidates[0][:prefix]
+                assert all(
+                    ms[: policy_prompt_length(ms, judge_scope)] == prompt
+                    for ms in candidates
+                ), f"{mode} candidates must share the original policy prompt"
+                if mode == "pass_at_k":
+                    return None
+                context = render_dialog(dict(messages=deepcopy(prompt)), 1, [], None)
+                append_extra_context(context, extra_context)
+                choice = BestOfNMixin.judge_candidates(
+                    self.chat_correcting,
+                    candidates,
+                    dialogs[keys[0]]["tools"],
+                    [dict(role="user", content=context)],
+                    reply_start=prefix,
+                    trajectory_scope=whole_trajectory,
+                )
+                winner = keys[choice["best_idx"]]
+                result.setdefault("best_of_n_scores", {}).update(
+                    zip(map(str, keys), choice["best_of_n_scores"])
+                )
+                if not single_turn and per_turn_batch:
+                    result.setdefault("best_of_n_info", {})[str(winner)] = choice[
+                        "best_of_n_info"
+                    ]
+                else:
+                    result["best_of_n_info"] = choice["best_of_n_info"]
+                return winner
+
             while True:
+                turn_keys = range(turn_first, max(dialogs) + 1)
+                allow_rollout = (
+                    len(turn_keys if per_turn_batch else branch_tips) < rollout_num
+                )
                 if not iid_sampling:
+                    selectable = None
+                    if not single_turn:
+                        if not per_turn_batch and not allow_rollout:
+                            # Finish the branch that occupied the last trajectory slot.
+                            selectable = [key]
+                        elif scope == "last_assistant":
+                            selectable = turn_keys
                     step = self.correct_and_rollout(
-                        session,
+                        cm,
                         dialogs,
-                        policy_chat,
+                        policy.chat_api,
                         adapter_policy,
                         tool_content,
-                        allow_rollout=len(dialogs) < rollout_num,
+                        allow_rollout=allow_rollout,
+                        selectable_keys=selectable,
                     )
                     key, tool_content = step["dialog_key"], step["tool_content"]
                     if tool_content is not None:
-                        continue
-                if mode == "till_good" or len(dialogs) == rollout_num:
-                    if not iid_sampling:
-                        outcome = (
-                            "is_good=true"
-                            if step["is_good"]
-                            else "policy rollout budget exhausted"
-                        )
-                        session.trajectory["messages"].append(
-                            dict(
-                                role="tool",
-                                name="correct_once",
-                                tool_call_id=session.pending_tool_calls[0]["id"],
-                                content=f"dialog_key={key}: {outcome}",
+                        operation = dialogs[key]["operations"][0]
+                        tool_runs[key] = tool_runs[int(operation["parent"])]
+                        if operation.get("is_prompt_modified"):
+                            kept = sum(
+                                m["role"] == "tool" for m in dialogs[key]["messages"]
                             )
+                            tool_runs[key] = tool_runs[key][:kept]
+                        branch_tips.append(key)
+                        continue
+                    if step["is_good"]:
+                        verdict = f"dialog_key={key} 已判 is_good=true，上一轮评审已归档。"
+                    else:
+                        verdict = f"dialog_key={key} 未判好，本轮候选名额已用尽，未再生成分支。"
+                    if step.get("find_feedback"):
+                        verdict += f" 原因：{step['find_feedback']}"
+
+                if per_turn_batch and allow_rollout:
+                    # Independent replies in this round start before its first assistant.
+                    messages = dialogs[turn_first]["messages"]
+                else:
+                    if per_turn_batch:
+                        key = select(turn_keys)
+                        if not single_turn:
+                            branch_tips = [key]  # Only this round's winner is executed.
+                    if single_turn:
+                        break
+                    adopt(policy, key)
+                    pending_calls = policy.pending_tool_calls
+                    if pending_calls:
+                        yield policy
+                        messages = policy.trajectory["messages"]
+                        assert messages[-1]["role"] == "assistant", (
+                            "Expected one policy reply after tool execution"
                         )
-                        session.trajectory.pop("loop_finish_reason", None)
-                    break
+                        child = max(dialogs) + 1
+                        tool_runs[child] = tool_runs[key] + (child,) * len(
+                            pending_calls
+                        )
+                        session_tool_runs[id(policy)] = tool_runs[child]
+                        dialogs[child] = _panda_dialog(
+                            messages,
+                            policy.trajectory.get("tools", []),
+                            dict(
+                                operator="start_new_round",
+                                parent=str(key),
+                                is_prompt_modified=True,
+                            ),
+                            policy.chat_api,
+                        )
+                        if key in branch_tips:
+                            branch_tips[branch_tips.index(key)] = child
+                        else:
+                            # Resampling a continuation of an old snapshot is a fork, not a forward step.
+                            branch_tips.append(child)
+                        if not iid_sampling:
+                            reply_start = policy_prompt_length(messages)
+                            action_index = next(
+                                i for i in reversed(range(reply_start))
+                                if messages[i]["role"] == "assistant"
+                            )
+                            selection = (
+                                f"从 {list(turn_keys)} 中选择了 dialog_key={key} 的轨迹"
+                                if per_turn_batch
+                                else f"沿 dialog_key={key} 的轨迹"
+                            )
+                            note = (
+                                f"- {verdict}\n- 随后，系统{selection}继续生成，并执行了其 tool_calls。"
+                                "以下依次是对应的 assistant 动作、工具结果和新的 policy 答复。"
+                            )
+                            if scope == "last_assistant":
+                                indices = ", ".join(
+                                    str(i + 1)
+                                    for i in range(reply_start, len(messages))
+                                )
+                                note += (
+                                    "\n- 此前各轮的 correction 范围已失效，旧 dialog_key 不可选择。"
+                                    f'现在只可修改或评价本轮的新 assistant（dialog_key="{child}", index="{indices}"）。'
+                                )
+                            tool_content = _dialog_feedback(
+                                dialogs, child, scope, note,
+                                start_index=action_index,
+                                previous_message=dialogs[key]["messages"][-1],
+                            )
+                        turn_first = key = child
+                        continue
+                    if policy.trajectory["loop_finish_reason"] != "stop":
+                        raise ValueError(
+                            f"Expected policy stop or tool_calls, got {policy.trajectory['loop_finish_reason']!r}"
+                        )
+                    if not (whole_trajectory and mode != "till_good" and allow_rollout):
+                        break
+                    policy = sessions.enter_context(initial.clone())
+                    messages = first["messages"]
 
                 new_key = max(dialogs) + 1
-                dialogs[new_key] = _generate_new_dialog(prompt, tools, policy_chat)
+                prompt_length = policy_prompt_length(messages)
+                dialogs[new_key] = _generate_new_dialog(
+                    messages[:prompt_length],
+                    policy.trajectory.get("tools", []),
+                    policy.chat_api,
+                )
+                tool_runs[new_key] = (
+                    tool_runs[turn_first] if per_turn_batch else initial_tool_runs
+                )
+                if per_turn_batch and turn_first != 1:
+                    dialogs[new_key]["operations"][0]["parent"] = dialogs[turn_first][
+                        "operations"
+                    ][0]["parent"]
+                branch_tips.append(new_key)
                 if not iid_sampling:
-                    (new_root,) = render_dialog(
-                        dialogs[new_key],
-                        new_key,
-                        [],
-                        self.correction_scope,
-                        last_turn_only=True,
-                    )
-                    tool_content = (
-                        f"<correcting_prompt>\n- dialog_key={key} 已判 is_good=true，上一轮评审已归档。\n"
+                    note = (
+                        f"- {verdict}\n"
                         f"- 以下是从原 policy prompt 独立生成的新答复（dialog_key={new_key}）。"
-                        "从这条新答复开始，用 correct_once 纠正不妥之处，满意后提交 is_good=true。\n</correcting_prompt>\n\n"
-                        + new_root["text"]
+                        "从这条新答复开始，用 correct_once 纠正不妥之处，满意后提交 is_good=true。"
+                    )
+                    tool_content = _dialog_feedback(
+                        dialogs,
+                        new_key,
+                        scope,
+                        note,
+                        start_index=max(0, prompt_length - 1),
+                        previous_message=messages[prompt_length - 1]
+                        if prompt_length
+                        else None,
                     )
                 key = new_key
 
-            # Keep the transcript, not MCP connections, credentials or tool executors.
-            correcting_trajectory = {
-                k: deepcopy(session.trajectory[k])
+            if not iid_sampling:
+                cm.trajectory["messages"].append(
+                    dict(
+                        role="tool",
+                        name="correct_once",
+                        tool_call_id=cm.pending_tool_calls[0]["id"],
+                        content=verdict,
+                    )
+                )
+                cm.trajectory.pop("loop_finish_reason", None)
+            result["correcting_trajectory"] = {
+                k: deepcopy(cm.trajectory[k])
                 for k in ("messages", "tools", "loop_finish_reason")
-                if k in session.trajectory
+                if k in cm.trajectory
             }
+            if whole_trajectory and mode != "till_good":
+                key = select(branch_tips)
+                if key is not None:
+                    adopt(policy_session, key)
 
-        result = dict(
-            iterative_correction_mode=mode,
-            policy_model_name=policy_chat.model,
-            correcting_model_name=self.chat_correcting.model,
-            rollout_num=rollout_num,
-            correcting_trajectory=correcting_trajectory,
-        )
-        if mode != "till_good":
-            candidates = [d["messages"] for d in dialogs.values()]
-            assert all(
-                ms[: policy_prompt_length(ms)] == prompt for ms in candidates
-            ), f"{mode} candidates must share the original policy prompt"
-        if mode == "best_of_n":
-            context = render_dialog(dict(messages=deepcopy(prompt)), 1, [], None)
-            append_extra_context(context, extra_context)
-            choice = BestOfNMixin.judge_candidates(
-                self.chat_correcting,
-                candidates,
-                tools,
-                [dict(role="user", content=context)],
-                reply_start=prompt_length,
-            )
-            key = list(dialogs)[choice["best_idx"]]
-            result.update(
-                best_of_n_scores=dict(
-                    zip(map(str, dialogs), choice["best_of_n_scores"])
-                ),
-                best_of_n_info=choice["best_of_n_info"],
-            )
         if mode != "pass_at_k":
             result.update(dialog_key=key, corrected_messages=dialogs[key]["messages"])
+        if not single_turn:
+            result["candidate_dialog_keys"] = branch_tips
         result["panda_json"] = dict(
             version="2.0",
             uuid=str(uuid4()),
@@ -393,21 +643,23 @@ if __name__ == "__main__":
     from onpanda.correcting_model.correcting_model import (
         build_correcting_model_with_policy,
     )
-    from onpanda.test_utils import get_test_trajectories
+    from onpanda.test_utils import get_test_trajectories, tool_name_to_call
 
     config = build_correcting_model_with_policy()
     trajectory = get_test_trajectories("bad_argument_arg2")
-    policy_session = mxlm.AgentSession(config["chat_policy"], trajectory)
     agent = CorrectingAgent(
         config["correcting_model"].chat_correcting,
         max_replacement_tokens=config["adapter_policy"].max_replacement_tokens,
     )
-    corrected = agent.iterative_correction(
-        policy_session,
-        extra_context="Pay attention to the second argument.",
-        rollout_num=3,
-        mode="best_of_n",
-    )
+    with mxlm.AgentSession(
+        config["chat_policy"], trajectory, tool_name_to_call=tool_name_to_call
+    ) as policy_session:
+        corrected = agent.run_policy_loop(
+            policy_session,
+            extra_context="Pay attention to the second argument.",
+            rollout_num=3,
+            mode="best_of_n",
+        )
     panda_json = corrected["panda_json"]
     correcting_trajectory = corrected["correcting_trajectory"]
     tree(corrected)
@@ -415,8 +667,5 @@ if __name__ == "__main__":
     tmp_prefix = f"/tmp/{boxx.localTimeStr()}"
     print("Save to:", tmp_prefix + ".corrected.json")
     boxx.savejson(corrected, tmp_prefix + ".corrected.json")
-    boxx.savejson(
-        corrected["correcting_trajectory"], tmp_prefix + ".correcting.panda.json"
-    )
-
-    boxx.savejson(corrected["panda_json"], tmp_prefix + ".policy.panda.json")
+    boxx.savejson(correcting_trajectory, tmp_prefix + ".correcting.panda.json")
+    boxx.savejson(panda_json, tmp_prefix + ".policy.panda.json")

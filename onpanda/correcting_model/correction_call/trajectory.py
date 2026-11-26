@@ -15,6 +15,13 @@ with mximport.inpkg():
 
 
 response_template = CorrectionCallResponseTemplate()
+_PREVIEW_EDGE_CHARS = 28
+
+
+def _excerpt(text):
+    if len(text) <= 2 * _PREVIEW_EDGE_CHARS:
+        return text
+    return text[:_PREVIEW_EDGE_CHARS] + "......" + text[-_PREVIEW_EDGE_CHARS:]
 
 
 def append_extra_context(content, extra_context):
@@ -97,10 +104,14 @@ def _render_body(message, index):
     return dict(applied, message=template_message, message_index=index)
 
 
-def policy_prompt_length(messages):
-    """Only trailing assistant messages are outside the shared policy prompt."""
+def policy_prompt_length(messages, correction_scope="last_assistant"):
+    """Return the shared prefix length for a reply or a whole user turn."""
     for i in reversed(range(len(messages))):
-        if messages[i]["role"] != "assistant":
+        role = messages[i]["role"]
+        if correction_scope == "after_last_user":
+            if role in ("user", "system"):
+                return i + 1
+        elif role != "assistant":
             return i + 1
     return 0
 
@@ -111,14 +122,19 @@ def render_dialog(
     ancestor_keys,
     correction_scope,
     *,
+    start_index=0,
+    previous_message=None,
     last_turn_only=False,
     rejected_message=None,
     continuation_prefix=None,
 ):
-    """Mark the full snapshot and render the dialog with its optional continuation prefix.
+    """Mark the full snapshot and render its suffix, keeping original message indices.
 
     The preview is sliced from the child at the approximate continuation boundary.
     When omitting history, show the last assistant for a child or the full new turn for a root.
+    previous_message is the executed action or last shared prompt message to excerpt
+    at start_index. Media in the excerpt becomes text placeholders; the stored
+    message and its correction scope are unchanged.
     last_assistant covers the last consecutive group of assistant messages.
     A scope of None displays shared context without marking any message correctable.
     """
@@ -130,17 +146,19 @@ def render_dialog(
         None,
     ), correction_scope
     area_start = len(messages) if correction_scope is None else 0
-    if correction_scope in ("last_assistant", "after_last_user"):
-        role = "assistant" if correction_scope == "last_assistant" else "user"
+    if correction_scope == "after_last_user":
+        area_start = policy_prompt_length(messages, correction_scope)
+    elif correction_scope == "last_assistant":
         area_start = next(
-            i for i in reversed(range(len(messages))) if messages[i]["role"] == role
+            i
+            for i in reversed(range(len(messages)))
+            if messages[i]["role"] == "assistant"
         )
-        if correction_scope == "last_assistant":
-            while area_start and messages[area_start - 1]["role"] == "assistant":
-                area_start -= 1
+        while area_start and messages[area_start - 1]["role"] == "assistant":
+            area_start -= 1
     namespace = response_template.namespace
     dialog = f'<{namespace}dialog key="{dialog_key}" ancestor_keys="{json.dumps(ancestor_keys)}"'
-    start = 0
+    start = start_index
     if last_turn_only or rejected_message is not None:
         if not messages or messages[-1]["role"] != "assistant":
             raise ValueError(
@@ -151,8 +169,8 @@ def render_dialog(
             if last_turn_only and not ancestor_keys
             else len(messages) - 1
         )
-        if start:
-            dialog += ' prefix_omitted="true"'
+    if start:
+        dialog += ' prefix_omitted="true"'
     parts = [dialog + ">\n"]
     tool_names = {}
     for index, message in enumerate(messages):
@@ -165,11 +183,11 @@ def render_dialog(
         ):
             correction = message.setdefault("sidecar", {}).setdefault("correction", {})
             correction["_correction_area"] = True
-        if index < start:
-            continue
         for call in message.get("tool_calls") or []:
             if call.get("id") and call.get("function", {}).get("name"):
                 tool_names[call["id"]] = call["function"]["name"]
+        if index < start:
+            continue
         if index != start:
             parts.append("\n__________\n")
         attrs = f'role="{message["role"]}" index="{index + 1}"'
@@ -180,10 +198,23 @@ def render_dialog(
                 attrs += f' name="{name}"'
             if call_id is not None:
                 attrs += f' tool_call_id="{call_id}"'
+        preview = previous_message is not None and index == start
         if correction.get("_correction_area"):
             attrs += ' correction="1"'
+        elif preview and message["role"] == "assistant":
+            attrs += ' correction="0"'
+        if preview:
+            attrs += ' context_only="true"'
+            message = previous_message
         body = _render_body(message, index)
         text = body["templated_prompt"]
+        if preview:
+            # Only field bodies follow '>'; names and IDs are mapped inside tag attributes.
+            # Work backwards so that shortening one field preserves all earlier offsets.
+            for mapping in reversed(body["key_path_prompt_mapping"]):
+                left, right = mapping["text_start"], mapping["text_end"]
+                if right - left > 2 * _PREVIEW_EDGE_CHARS and text[left - 1] == ">":
+                    text = text[:left] + _excerpt(text[left:right]) + text[right:]
         if rejected_message is not None:
             bodies = [text, _render_body(rejected_message, index)["templated_prompt"]]
             if continuation_prefix is not None:
@@ -203,16 +234,14 @@ def render_dialog(
                 )
         parts.append(f"<{namespace}message {attrs}>\n")
         if message["role"] != "assistant" and isinstance(message.get("content"), list):
-            offset = next(
-                m["text_start"]
-                for m in body["key_path_prompt_mapping"]
-                if m["key_path"] == ["content"]
-            )
+            # _render_body leaves the content slot empty; an earlier field may now be shorter.
+            offset = text.rindex(response_template.content_end_marker)
             parts.append(text[:offset])
-            parts.extend(
-                item["text"] if item["type"] == "text" else item
-                for item in message["content"]
-            )
+            for item in message["content"]:
+                if item["type"] == "text":
+                    parts.append(_excerpt(item["text"]) if preview else item["text"])
+                else:
+                    parts.append(f"[{item['type']} placeholder]" if preview else item)
             text = text[offset:]
         parts.append(text)
     parts.append(f"\n</{namespace}dialog>")

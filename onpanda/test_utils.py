@@ -268,6 +268,18 @@ def get_test_reasoning_msgs1(error_type="stop_reasoning"):
     return messages
 
 
+def _read_file(tool_call):
+    """Serve the in-memory file used by the read_file trajectories."""
+    args = json.loads(tool_call["function"]["arguments"])
+    if args["path"] != "/tmp/a.txt":
+        return f"File not found: {args['path']}"
+    lines = [f"Line {i}" for i in range(1, 21)]
+    return "\n".join(lines[: args.get("limit")])
+
+
+tool_name_to_call = {"read_file": _read_file}
+
+
 def get_test_reasoning_tool_calls_msgs1(error_type="bad_reasoning"):
     """A rejected reasoning tool call response, whose thinking picks the wrong file path."""
     tools = [
