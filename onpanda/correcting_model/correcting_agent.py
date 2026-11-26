@@ -10,14 +10,14 @@ import mximport
 import mxlm
 
 with mximport.inpkg():
-    from .best_of_n_mixin import BestOfNMixin
+    from .correction_call.best_of_n_judge import best_of_n_judge
     from .correction_call.trajectory import (
-        append_extra_context,
         apply_correct_once,
         build_initial_cm_traj,
         policy_prompt_length,
         render_dialog,
         response_template,
+        shared_dialog_prefix,
     )
     from .far_correction_utils import FindAndReplaceCorrectionAdapter
 
@@ -77,7 +77,11 @@ def _drive_policy_turns(turns):
 
 
 class CorrectingAgent:
-    """One CM conversation for all policy candidates and tool rounds of a run."""
+    """One correction conversation per run and one judge session per comparison.
+
+    best_of_n_trajectories lists judge trajectories in order, or is empty if no
+    comparison ran. Each participating dialog has its score in annotate.customs.
+    """
 
     def __init__(
         self,
@@ -367,9 +371,12 @@ class CorrectingAgent:
         )
         result = dict(
             iterative_correction_mode=mode,
+            correction_scope=scope,
             policy_model_name=policy_session.chat_api.model,
+            policy_name_or_path=policy_session.chat_api.name_or_path,
             correcting_model_name=self.chat_correcting.model,
             rollout_num=rollout_num,
+            best_of_n_trajectories=[],
         )
         with ExitStack() as sessions:
             policy = (
@@ -419,39 +426,21 @@ class CorrectingAgent:
                 )
 
             def select(keys):
-                candidates = [dialogs[k]["messages"] for k in keys]
-                judge_scope = (
-                    "after_last_user" if whole_trajectory else "last_assistant"
-                )
-                prefix = policy_prompt_length(candidates[0], judge_scope)
-                prompt = candidates[0][:prefix]
-                assert all(
-                    ms[: policy_prompt_length(ms, judge_scope)] == prompt
-                    for ms in candidates
-                ), f"{mode} candidates must share the original policy prompt"
+                candidates = {str(k): dialogs[k] for k in keys}
                 if mode == "pass_at_k":
+                    shared_dialog_prefix(
+                        candidates,
+                        "after_last_user" if whole_trajectory else "last_assistant",
+                    )
                     return None
-                context = render_dialog(dict(messages=deepcopy(prompt)), 1, [], None)
-                append_extra_context(context, extra_context)
-                choice = BestOfNMixin.judge_candidates(
+                choice = best_of_n_judge(
                     self.chat_correcting,
-                    candidates,
-                    dialogs[keys[0]]["tools"],
-                    [dict(role="user", content=context)],
-                    reply_start=prefix,
+                    dict(dialogs=candidates),
+                    extra_context=extra_context,
                     trajectory_scope=whole_trajectory,
                 )
-                winner = keys[choice["best_idx"]]
-                result.setdefault("best_of_n_scores", {}).update(
-                    zip(map(str, keys), choice["best_of_n_scores"])
-                )
-                if not single_turn and per_turn_batch:
-                    result.setdefault("best_of_n_info", {})[str(winner)] = choice[
-                        "best_of_n_info"
-                    ]
-                else:
-                    result["best_of_n_info"] = choice["best_of_n_info"]
-                return winner
+                result["best_of_n_trajectories"].append(choice["trajectory"])
+                return int(choice["best_dialog_key"])
 
             while True:
                 turn_keys = range(turn_first, max(dialogs) + 1)
@@ -669,3 +658,4 @@ if __name__ == "__main__":
     boxx.savejson(corrected, tmp_prefix + ".corrected.json")
     boxx.savejson(correcting_trajectory, tmp_prefix + ".correcting.panda.json")
     boxx.savejson(panda_json, tmp_prefix + ".policy.panda.json")
+    boxx.savejson(corrected["best_of_n_trajectories"][-1], tmp_prefix + ".best_of_n.panda.json")

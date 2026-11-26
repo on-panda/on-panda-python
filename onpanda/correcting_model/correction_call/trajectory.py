@@ -89,16 +89,16 @@ def build_initial_cm_traj(
     return cm_traj
 
 
-def _render_body(message, index):
-    """Use one template space for both CM display and anchor lookup."""
-    assert (
-        "reasoning_content" not in message
-    ), "Convert reasoning_content to reasoning before correction"
+def _render_body(message, index, template=response_template):
+    """Render a message body and retain its anchor mapping."""
+    assert "reasoning_content" not in message, (
+        "Convert reasoning_content to reasoning before rendering"
+    )
     # Every candidate is displayed as complete, including a length-limited response.
     template_message = dict(message, finish_reason="stop")
     if message["role"] != "assistant" and isinstance(message.get("content"), list):
         template_message["content"] = ""
-    applied = response_template.apply(template_message)
+    applied = template.apply(template_message)
     # mxlm anchors a body without mapped channels at the start of empty content.
     template_message.setdefault("content", "")
     return dict(applied, message=template_message, message_index=index)
@@ -116,12 +116,24 @@ def policy_prompt_length(messages, correction_scope="last_assistant"):
     return 0
 
 
+def shared_dialog_prefix(dialogs, correction_scope):
+    """Return the shared message prefix for a batch of candidate dialogs."""
+    messages = (dialog["messages"] for dialog in dialogs.values())
+    first = next(messages)
+    prefix = first[: policy_prompt_length(first, correction_scope)]
+    assert all(
+        ms[: policy_prompt_length(ms, correction_scope)] == prefix for ms in messages
+    ), "Candidates must share the same message prefix"
+    return prefix
+
+
 def render_dialog(
     policy_traj,
-    dialog_key,
-    ancestor_keys,
-    correction_scope,
+    dialog_key=None,
+    ancestor_keys=None,
+    correction_scope=None,
     *,
+    template=response_template,
     start_index=0,
     previous_message=None,
     last_turn_only=False,
@@ -136,7 +148,9 @@ def render_dialog(
     at start_index. Media in the excerpt becomes text placeholders; the stored
     message and its correction scope are unchanged.
     last_assistant covers the last consecutive group of assistant messages.
-    A scope of None displays shared context without marking any message correctable.
+    A scope of None clears old correction marks without marking new ones.
+    Omit dialog_key or ancestor_keys to leave that attribute out of the header.
+    The template supplies the namespace and all message-body tags; it defaults to CM.
     """
     messages = policy_traj["messages"]
     assert correction_scope in (
@@ -156,8 +170,12 @@ def render_dialog(
         )
         while area_start and messages[area_start - 1]["role"] == "assistant":
             area_start -= 1
-    namespace = response_template.namespace
-    dialog = f'<{namespace}dialog key="{dialog_key}" ancestor_keys="{json.dumps(ancestor_keys)}"'
+    namespace = template.namespace
+    dialog = f"<{namespace}dialog"
+    if dialog_key is not None:
+        dialog += f' key="{dialog_key}"'
+    if ancestor_keys is not None:
+        dialog += f' ancestor_keys="{json.dumps(ancestor_keys)}"'
     start = start_index
     if last_turn_only or rejected_message is not None:
         if not messages or messages[-1]["role"] != "assistant":
@@ -206,7 +224,7 @@ def render_dialog(
         if preview:
             attrs += ' context_only="true"'
             message = previous_message
-        body = _render_body(message, index)
+        body = _render_body(message, index, template)
         text = body["templated_prompt"]
         if preview:
             # Only field bodies follow '>'; names and IDs are mapped inside tag attributes.
@@ -216,7 +234,10 @@ def render_dialog(
                 if right - left > 2 * _PREVIEW_EDGE_CHARS and text[left - 1] == ">":
                     text = text[:left] + _excerpt(text[left:right]) + text[right:]
         if rejected_message is not None:
-            bodies = [text, _render_body(rejected_message, index)["templated_prompt"]]
+            bodies = [
+                text,
+                _render_body(rejected_message, index, template)["templated_prompt"],
+            ]
             if continuation_prefix is not None:
                 continuation_prefix = text[: len(continuation_prefix)]
                 bodies.append(continuation_prefix)
@@ -235,7 +256,7 @@ def render_dialog(
         parts.append(f"<{namespace}message {attrs}>\n")
         if message["role"] != "assistant" and isinstance(message.get("content"), list):
             # _render_body leaves the content slot empty; an earlier field may now be shorter.
-            offset = text.rindex(response_template.content_end_marker)
+            offset = text.rindex(template.content_end_marker)
             parts.append(text[:offset])
             for item in message["content"]:
                 if item["type"] == "text":
