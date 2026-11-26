@@ -58,7 +58,7 @@ BEST_OF_N_JUDGE_TOOL = {
 
 
 def _run_judge_session(
-    chat_correcting,
+    cm_chat,
     dialogs,
     shared_prefix,
     *,
@@ -171,7 +171,7 @@ def _run_judge_session(
         return f"Accepted scores. Best dialog_key={winner}."
 
     with AgentSession(
-        chat_correcting,
+        cm_chat,
         {"messages": judge_messages, "tools": [BEST_OF_N_JUDGE_TOOL]},
         tool_name_to_call={BEST_OF_N_JUDGE_TOOL_NAME: set_best_of_n_scores},
     ) as judge:
@@ -205,7 +205,7 @@ def _run_judge_session(
 
 
 def best_of_n_judge(
-    chat_correcting, panda_json, *, extra_context=None, trajectory_scope=False
+    cm_chat, panda_json, *, extra_context=None, trajectory_scope=False
 ):
     """Rank the supplied Panda dialogs by their original numeric keys.
 
@@ -222,7 +222,7 @@ def best_of_n_judge(
         dialogs, "after_last_user" if trajectory_scope else "last_assistant"
     )
     choice = _run_judge_session(
-        chat_correcting,
+        cm_chat,
         dialogs,
         prompt,
         reply_start=len(prompt),
@@ -260,9 +260,9 @@ if __name__ == "__main__":
             )
         }
     }
-    chat = ChatAPI.free_api(stream=False)
+    cm_chat = ChatAPI.free_api(stream=False)
     choice = best_of_n_judge(
-        chat,
+        cm_chat,
         panda_json,
         extra_context="Check the file path and line limit in the tool call, not just the assistant's stated plan.",
     )

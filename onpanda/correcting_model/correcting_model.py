@@ -448,6 +448,7 @@ def build_correcting_model_with_policy(reasoning=True):
     )
     return dict(
         correcting_model=correcting_model,
+        cm_chat=correcting_model.chat_correcting,
         chat_policy=chat_policy,
         adapter_policy=adapter_policy,
     )

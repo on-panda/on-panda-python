@@ -93,7 +93,7 @@ class CorrectingAgent:
         max_correction_attempts=5,
     ):
         assert max_replacement_tokens >= 1, "max_replacement_tokens must be at least 1"
-        self.chat_correcting = cm_chat
+        self.cm_chat = cm_chat
         self.max_replacement_tokens = max_replacement_tokens
         self.correction_scope = correction_scope
         self.base_cm_traj = base_cm_traj
@@ -118,14 +118,18 @@ class CorrectingAgent:
         )
         key = max(dialogs)
         arguments_text = calls[0]["function"]["arguments"]
+        feedback = None
         try:
             arguments = json.loads(arguments_text)
         except json.JSONDecodeError as error:
             arguments = arguments_text
             feedback = f"correct_once 的参数不是有效的 JSON：{error}"
         else:
+            arguments_text = json.dumps(arguments, ensure_ascii=False, indent=2)
+            if not isinstance(arguments, dict):
+                feedback = "correct_once 的参数必须是 JSON 对象"
+        if feedback is None:
             key = arguments.get("dialog_key", key)
-            feedback = None
             if type(key) is not int or key not in dialogs:
                 feedback = f"dialog_key={key!r} 不存在"
             elif selectable_keys is not None and key not in selectable_keys:
@@ -134,12 +138,18 @@ class CorrectingAgent:
             if feedback:
                 feedback += f"，可选值：{list(dialogs if selectable_keys is None else selectable_keys)}"
                 key = None
-            arguments_text = json.dumps(arguments, ensure_ascii=False, indent=2)
+            elif missing := {"is_good", "justification"} - arguments.keys():
+                feedback = "correct_once 缺少必填参数：" + "、".join(sorted(missing))
+            elif not isinstance(arguments["is_good"], bool):
+                feedback = "correct_once 的 is_good 必须是布尔值 true 或 false"
 
         if feedback:
             applied = dict(
                 messages_location=dict(
-                    not_found=True, match_num=0, find_feedback=feedback
+                    invalid_arguments=True,
+                    not_found=True,
+                    match_num=0,
+                    find_feedback=feedback,
                 )
             )
         else:
@@ -177,7 +187,7 @@ class CorrectingAgent:
         allow_rollout=True,
         selectable_keys=None,
     ):
-        """Review once (retry a missed location) and create at most one policy candidate."""
+        """Retry invalid arguments or a missed location and create at most one candidate."""
         for _ in range(self.max_correction_attempts):
             decision = self.correct(
                 correcting_session,
@@ -187,7 +197,10 @@ class CorrectingAgent:
             )
             key, record = decision["dialog_key"], decision["correction"]
             location = record["messages_location"]
-            if not location.get("not_found") or (not allow_rollout and key is not None):
+            # A final review still needs a valid verdict, but not a usable edit location.
+            if not location.get("not_found") or (
+                not allow_rollout and not location.get("invalid_arguments")
+            ):
                 break
             tool_content = (
                 f"<correcting_prompt>\n{location['find_feedback']}。请重新提交 correct_once。\n"
@@ -215,7 +228,7 @@ class CorrectingAgent:
                 parent["messages"][:-1], tools, policy_chat
             )
             note = (
-                f"- {location['find_feedback']}。未定位到修改位置，未应用 replacement_text。\n"
+                f"- {location['find_feedback']}。未应用 replacement_text。\n"
                 f"- policy model 已基于 dialog_key={key} 重新生成本轮 assistant 答复。"
             )
         else:
@@ -374,7 +387,7 @@ class CorrectingAgent:
             correction_scope=scope,
             policy_model_name=policy_session.chat_api.model,
             policy_name_or_path=policy_session.chat_api.name_or_path,
-            correcting_model_name=self.chat_correcting.model,
+            correcting_model_name=self.cm_chat.model,
             rollout_num=rollout_num,
             best_of_n_trajectories=[],
         )
@@ -398,7 +411,7 @@ class CorrectingAgent:
                 first, self.base_cm_traj, extra_context, None if iid_sampling else scope
             )
             cm = sessions.enter_context(
-                mxlm.AgentSession(self.chat_correcting, cm_traj, self.tool_name_to_call)
+                mxlm.AgentSession(self.cm_chat, cm_traj, self.tool_name_to_call)
             )
             if not iid_sampling:
                 adapter_policy = FindAndReplaceCorrectionAdapter(
@@ -434,7 +447,7 @@ class CorrectingAgent:
                     )
                     return None
                 choice = best_of_n_judge(
-                    self.chat_correcting,
+                    self.cm_chat,
                     dict(dialogs=candidates),
                     extra_context=extra_context,
                     trajectory_scope=whole_trajectory,
@@ -637,7 +650,7 @@ if __name__ == "__main__":
     config = build_correcting_model_with_policy()
     trajectory = get_test_trajectories("bad_argument_arg2")
     agent = CorrectingAgent(
-        config["correcting_model"].chat_correcting,
+        cm_chat=config["cm_chat"],
         max_replacement_tokens=config["adapter_policy"].max_replacement_tokens,
     )
     with mxlm.AgentSession(
