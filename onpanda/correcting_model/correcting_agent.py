@@ -22,7 +22,7 @@ with mximport.inpkg():
     from .far_correction_utils import FindAndReplaceCorrectionAdapter
 
 
-def _panda_dialog(messages, tools, operation, policy_chat):
+def _panda_dialog(messages, tools, operation, policy_chat, policy_responses=None):
     if operation:
         operation.update(
             time=time.time_ns() // 1_000_000,
@@ -33,12 +33,15 @@ def _panda_dialog(messages, tools, operation, policy_chat):
                 if k in ("model", "temperature", "top_p", "max_tokens")
             },
         )
-    return dict(
+    dialog = dict(
         messages=deepcopy(messages),
         tools=deepcopy(tools),
         operations=[operation] if operation else [],
         annotate=dict(is_good=False),
     )
+    if policy_responses:
+        dialog["policy_responses"] = policy_responses
+    return dialog
 
 
 def _generate_new_dialog(messages, tools, policy_chat):
@@ -48,6 +51,7 @@ def _generate_new_dialog(messages, tools, policy_chat):
         tools,
         dict(operator="generate_new", is_new_generated=True, message_index=-1),
         policy_chat,
+        policy_responses=[rollout["response"]],
     )
 
 
@@ -68,17 +72,23 @@ def _dialog_feedback(dialogs, key, scope, note, **render_options):
 def _drive_policy_turns(turns):
     """Run each yielded policy tool batch locally and return the generator's final result."""
     with closing(turns):
+        responses = None
         while True:
             try:
-                policy = next(turns)
+                policy = turns.send(responses)
             except StopIteration as done:
                 return done.value
-            policy.run_agentic_loop(auto_approve_run_num=1, max_turns=1)
+            responses = policy.run_agentic_loop(auto_approve_run_num=1, max_turns=1)[
+                "responses"
+            ]
 
 
 class CorrectingAgent:
     """One correction conversation per run and one judge session per comparison.
 
+    Each correct_once review adds a correction summary to the reviewed dialog's
+    annotate.customs. Only an applied edit has an applied field. A new dialog's
+    policy_responses contains just the raw replies that generated it, if any.
     best_of_n_trajectories lists judge trajectories in order, or is empty if no
     comparison ran. Each participating dialog has its score in annotate.customs.
     """
@@ -125,7 +135,6 @@ class CorrectingAgent:
             arguments = arguments_text
             feedback = f"correct_once 的参数不是有效的 JSON：{error}"
         else:
-            arguments_text = json.dumps(arguments, ensure_ascii=False, indent=2)
             if not isinstance(arguments, dict):
                 feedback = "correct_once 的参数必须是 JSON 对象"
         if feedback is None:
@@ -165,11 +174,7 @@ class CorrectingAgent:
             responses=result["responses"],
         )
         if key is not None:
-            dialog = dialogs[key]
-            dialog.setdefault("agent_corrections", []).append(record)
-            dialog["annotate"].setdefault("customs", []).append(
-                dict(name="correction_once", type="text", text=arguments_text)
-            )
+            dialogs[key].setdefault("agent_corrections", []).append(record)
         return dict(
             dialog_key=key,
             correction=record,
@@ -188,6 +193,7 @@ class CorrectingAgent:
         selectable_keys=None,
     ):
         """Retry invalid arguments or a missed location and create at most one candidate."""
+        reviews = []
         for _ in range(self.max_correction_attempts):
             decision = self.correct(
                 correcting_session,
@@ -196,6 +202,9 @@ class CorrectingAgent:
                 selectable_keys=selectable_keys,
             )
             key, record = decision["dialog_key"], decision["correction"]
+            review = {"arguments": record["arguments"]}
+            if key is not None:
+                reviews.append((key, review))
             location = record["messages_location"]
             # A final review still needs a valid verdict, but not a usable edit location.
             if not location.get("not_found") or (
@@ -213,6 +222,7 @@ class CorrectingAgent:
         if location.get("is_good") or not allow_rollout:
             return dict(
                 dialog_key=key,
+                reviews=reviews,
                 corrected_messages=parent["messages"],
                 is_good=bool(location.get("is_good")),
                 find_feedback=location.get("find_feedback")
@@ -221,6 +231,7 @@ class CorrectingAgent:
                 tool_content=None,
             )
         tools = parent["tools"]
+        child = max(dialogs) + 1
         continuation_prefix = None
         if location.get("not_found"):
             rejected_message = None
@@ -249,15 +260,18 @@ class CorrectingAgent:
             )
             if fork < policy_prompt_length(parent["messages"]):
                 note += "\n- 修改点之后的历史消息已截断。以下只展示分叉处的新答复，尚未执行它的工具调用。"
+            policy_responses = None
             if messages[-1].get("finish_reason") not in ("stop", "tool_calls"):
                 continuation_prefix = record["truncated_continue_prefix"]
                 note += "下方先示意续写起点，再展示 policy model 续写后的答复。"
-                messages = policy_chat(
+                rollout = policy_chat(
                     dict(messages=messages, tools=tools),
                     return_traj=True,
                     continue_final_message=True,
                     skip_special_tokens=False,
-                )["trajectory"]["messages"]
+                )
+                messages = rollout["trajectory"]["messages"]
+                policy_responses = [rollout["response"]]
             else:
                 note += "replacement_text 已结束本条消息，未请求 policy model 续写。"
             operation = dict(
@@ -265,13 +279,23 @@ class CorrectingAgent:
                 is_prompt_modified=fork < policy_prompt_length(parent["messages"]),
                 continue_with_input=dict(input_patch=truncated["replacement"]),
             )
-            child_dialog = _panda_dialog(messages, tools, operation, policy_chat)
+            child_dialog = _panda_dialog(
+                messages, tools, operation, policy_chat, policy_responses
+            )
+            prefix = truncated["truncated_prefix"]
+            review["applied"] = {
+                "continue_prefix": prefix if len(prefix) <= 40 else "..." + prefix[-40:],
+                "policy_model_name": policy_chat.model,
+                "policy_tokenizer": adapter_policy.tokenizer.name_or_path,
+                "max_replacement_tokens": adapter_policy.max_replacement_tokens,
+                "corrected_dialog_key": child,
+            }
         child_dialog["operations"][0]["parent"] = str(key)
-        child = max(dialogs) + 1
         dialogs[child] = child_dialog
         record["corrected_dialog_key"] = child
         return dict(
             dialog_key=child,
+            reviews=reviews,
             corrected_messages=child_dialog["messages"],
             tool_content=_dialog_feedback(
                 dialogs,
@@ -359,8 +383,8 @@ class CorrectingAgent:
     ):
         """Yield the selected session before executing its pending policy tools.
 
-        Resume after the driver has added the tool results and one new policy reply
-        to that same session. Return the correction result when sampling is finished.
+        Send back the policy loop's responses after it adds the tool results and one
+        new reply to that session. Return the correction result when sampling is finished.
         """
         if mode not in ("till_good", "best_of_n", "pass_at_k"):
             raise ValueError(f"Unknown iterative_correction mode: {mode}")
@@ -477,6 +501,18 @@ class CorrectingAgent:
                         allow_rollout=allow_rollout,
                         selectable_keys=selectable,
                     )
+                    for reviewed_key, review in step["reviews"]:
+                        summary = {
+                            "arguments": review["arguments"],
+                            "correcting_model_name": self.cm_chat.model,
+                            "correcting_mode": f"{mode}@{rollout_num}, scope: {scope}",
+                        }
+                        if "applied" in review:
+                            summary["applied"] = review["applied"]
+                        text = json.dumps(summary, ensure_ascii=False, indent=2)
+                        dialogs[reviewed_key]["annotate"].setdefault("customs", []).append(
+                            {"name": "correction", "type": "text", "text": text}
+                        )
                     key, tool_content = step["dialog_key"], step["tool_content"]
                     if tool_content is not None:
                         operation = dialogs[key]["operations"][0]
@@ -508,7 +544,7 @@ class CorrectingAgent:
                     adopt(policy, key)
                     pending_calls = policy.pending_tool_calls
                     if pending_calls:
-                        yield policy
+                        responses = yield policy
                         messages = policy.trajectory["messages"]
                         assert messages[-1]["role"] == "assistant", (
                             "Expected one policy reply after tool execution"
@@ -527,6 +563,7 @@ class CorrectingAgent:
                                 is_prompt_modified=True,
                             ),
                             policy.chat_api,
+                            policy_responses=responses,
                         )
                         if key in branch_tips:
                             branch_tips[branch_tips.index(key)] = child

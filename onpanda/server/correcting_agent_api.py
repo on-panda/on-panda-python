@@ -289,9 +289,10 @@ def _external_run(config, chat_policy, messages, tools, **options):
             agent._policy_turns(policy, context["extra_context_content"], **options)
         ) as turns,
     ):
+        responses = None
         while True:
             try:
-                pending = next(turns)
+                pending = turns.send(responses)
             except StopIteration as done:
                 corrected = done.value
                 break
@@ -315,7 +316,7 @@ def _external_run(config, chat_policy, messages, tools, **options):
             # The harness owns the prompt and executes tools; never replay them here.
             pending.chat_api = next_chat
             pending.trajectory.update(messages=messages, tools=tools or [])
-            pending.run_agentic_loop(max_turns=1)
+            responses = pending.run_agentic_loop(max_turns=1)["responses"]
     candidate = _completion_for(messages, corrected["corrected_messages"])
     _write_run_log(config, options, chat, chat_policy, context, corrected)
     return corrected, [candidate]
