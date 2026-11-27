@@ -308,20 +308,6 @@ class CorrectingAgent:
             ),
         )
 
-    def iterative_correction_till_good(
-        self, policy_session, extra_context=None, max_rollouts=5, iid_sampling=False
-    ):
-        """Standalone till_good entry point with the same per-call CM history."""
-        result = self.iterative_correction(
-            policy_session,
-            extra_context,
-            rollout_num=max_rollouts,
-            iid_sampling=iid_sampling,
-        )
-        return {
-            ("max_rollouts" if k == "rollout_num" else k): v for k, v in result.items()
-        }
-
     def iterative_correction(
         self,
         policy_session,
