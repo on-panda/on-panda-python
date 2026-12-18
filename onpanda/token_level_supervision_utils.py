@@ -1,3 +1,4 @@
+import re
 from typing import List, Dict, Tuple
 
 STOP_TOKEN_DEFAULT = "<|stop|>"  # legacy placeholder for tokenizers without EOS
@@ -296,7 +297,15 @@ utf8_tokenizer = UTF8Tokenizer()
 
 
 def _from_pretrained_local_first(name_or_path, **kwargs):
-    from transformers import AutoTokenizer
+    from transformers import AutoTokenizer, __version__ as transformers_version
+
+    if re.match(r"(?:stepfun-ai/)?Step-5(?:-|$)", name_or_path, re.IGNORECASE):
+        from packaging.version import Version
+
+        assert Version(transformers_version) >= Version("5.22.0"), (
+            f"{name_or_path} requires transformers>=5.22.0 to preserve whitespace; "
+            f"found {transformers_version}"
+        )
 
     try:
         local_kwargs = dict(kwargs, local_files_only=True)
