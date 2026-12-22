@@ -379,6 +379,15 @@ def build_test_correcting_model(
     )
 
 
+def _chat_api_with_env_overrides(env_name, **kwargs):
+    json5_str = os.environ.get(env_name)
+    if json5_str:
+        import json5
+
+        kwargs.update(json5.loads(json5_str))
+    return mxlm.ChatAPI(**kwargs)
+
+
 def build_reasoning_correcting_model(
     chat_correcting=None,
     adapter=None,
@@ -386,12 +395,12 @@ def build_reasoning_correcting_model(
 ):
     from dotenv import load_dotenv
     from pathlib import Path
-    import os
     import onpanda
 
     load_dotenv(Path(__file__).resolve().parents[2] / ".env.local")
     if chat_correcting is None:
-        chat_correcting = mxlm.ChatAPI(
+        chat_correcting = _chat_api_with_env_overrides(
+            "REASONING_CM_EXTRA_PARAMETERS_JSON5",
             base_url=os.environ.get(
                 "REASONING_CM_BASE_URL", "https://api.inference.wandb.ai/v1"
             ),
@@ -400,7 +409,6 @@ def build_reasoning_correcting_model(
             ),
             model=os.environ.get("REASONING_CM_MODEL", "moonshotai/Kimi-K2.6"),
             temperature=1,
-            top_p=0.95,
             max_tokens=1024 * 10,
             is_reasoning=True,
         )
@@ -418,7 +426,7 @@ def build_reasoning_correcting_model(
 def build_correcting_model_with_policy(reasoning=True):
     import onpanda
 
-    new_kwargs = dict(max_tokens=1536, temperature=0.8)
+    new_kwargs = dict(max_tokens=32000)
     if reasoning:
         correcting_model = build_reasoning_correcting_model()
         new_kwargs["model"] = os.environ.get(
@@ -426,13 +434,9 @@ def build_correcting_model_with_policy(reasoning=True):
         )  # should support continue_final_message
     else:
         correcting_model = build_test_correcting_model()
-    extra_parameters_json5_str = os.environ.get("POLICY_API_EXTRA_PARAMETERS_JSON5", "")
-    if extra_parameters_json5_str:
-        import json5
-
-        extra_parameters = json5.loads(extra_parameters_json5_str)
-        new_kwargs.update(extra_parameters)
-    chat_policy = mxlm.ChatAPI(
+        new_kwargs = correcting_model.chat_correcting.default_kwargs | new_kwargs
+    chat_policy = _chat_api_with_env_overrides(
+        "POLICY_API_EXTRA_PARAMETERS_JSON5",
         base_url=os.environ.get(
             "POLICY_API_BASE_URL", correcting_model.chat_correcting.base_url
         ),
@@ -440,7 +444,7 @@ def build_correcting_model_with_policy(reasoning=True):
             "POLICY_API_KEY", correcting_model.chat_correcting.api_key
         ),
         name_or_path=os.environ.get("POLICY_RESPONSE_TEMPLATE_NAME_OR_PATH"),
-        **(correcting_model.chat_correcting.default_kwargs | new_kwargs),
+        **new_kwargs,
     )
     adapter_policy = onpanda.FindAndReplaceCorrectionAdapter(
         tokenizer=os.environ.get("POLICY_TOKENIZER_NAME_OR_PATH"),

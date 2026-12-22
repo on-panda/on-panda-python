@@ -692,6 +692,6 @@ if __name__ == "__main__":
     tmp_prefix = f"/tmp/{boxx.localTimeStr()}"
     print("Save to:", tmp_prefix + ".corrected.json")
     boxx.savejson(corrected, tmp_prefix + ".corrected.json")
-    boxx.savejson(correcting_trajectory, tmp_prefix + ".correcting.panda.json")
+    boxx.savejson(correcting_trajectory, tmp_prefix + ".correcting.chat.json")
     boxx.savejson(panda_json, tmp_prefix + ".policy.panda.json")
-    boxx.savejson(corrected["best_of_n_trajectories"][-1], tmp_prefix + ".best_of_n.panda.json")
+    boxx.savejson(corrected["best_of_n_trajectories"][-1], tmp_prefix + ".best_of_n.chat.json")
