@@ -299,7 +299,9 @@ utf8_tokenizer = UTF8Tokenizer()
 def _from_pretrained_local_first(name_or_path, **kwargs):
     from transformers import AutoTokenizer, __version__ as transformers_version
 
-    if re.match(r"(?:stepfun-ai/)?Step-5(?:-|$)", name_or_path, re.IGNORECASE):
+    if name_or_path.rstrip("/").lower().endswith("/stepfun-ai/step-5") or re.match(
+        r"(?:stepfun-ai/)?Step-5(?:-|$)", name_or_path, re.IGNORECASE
+    ):
         from packaging.version import Version
 
         assert Version(transformers_version) >= Version("5.22.0"), (
