@@ -23,6 +23,7 @@ correct_once_tool_cn = {
     - reasoning、content 和 tool_calls 都属于模型输出；其余消息、消息头、工具定义和补充信息只用作评估背景
     - 如果 Chain of Thought 有问题，不可以跳过 CoT 或 reasoning 直接修改最终结果，仍然只认准“首个明显不恰当的 token”
     - 一次 correct_once 的作用有限，不必一次修改到位，也不用在意首个不恰当 token 之后是否还有问题；后续系统会继续纠正，目标是让正常前缀增长，直到 policy model 输出完全恰当
+    - 禁止跳过前面有问题的过程，而直接去修改最终结果
 
 ## 定位与修改
 - 确定修改位置
